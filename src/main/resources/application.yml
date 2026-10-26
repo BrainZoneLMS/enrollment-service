@@ -1,9 +1,16 @@
 server:
   port: 8083
 
+services:
+  course:
+    url: ${COURSE_SERVICE_URL:http://localhost:8082}
+
 spring:
   application:
     name: enrollment-service
+  mvc:
+    problemdetails:
+      enabled: true
   threads:
     virtual:
       enabled: true
@@ -23,6 +30,12 @@ spring:
     enabled: true
     locations: classpath:db/migration
     baseline-on-migrate: true
+
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
 
 management:
   endpoints:
