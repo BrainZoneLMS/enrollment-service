@@ -1,9 +1,11 @@
 package com.brainzone.enrollment.service.impl;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.List;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -14,6 +16,22 @@ import com.brainzone.enrollment.enums.EnrollmentStatus;
 import com.brainzone.enrollment.repository.EnrollmentRepository;
 import com.brainzone.enrollment.service.EnrollmentService;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
+import com.brainzone.enrollment.repository.LessonProgressRepository;
+import com.brainzone.enrollment.repository.QuizProgressRepository;
+import com.brainzone.enrollment.entity.LessonProgress;
+import com.brainzone.enrollment.entity.QuizProgress;
+import com.brainzone.enrollment.enums.LessonProgressStatus;
+import com.brainzone.enrollment.dto.response.CourseProgressResponse;
+import com.brainzone.enrollment.dto.response.LessonProgressItemResponse;
+import com.brainzone.enrollment.dto.response.QuizProgressItemResponse;
+import com.brainzone.enrollment.exception.EnrollmentErrorCode;
+import com.brainzone.enrollment.exception.EnrollmentException;
+import com.brainzone.enrollment.service.StreamMutexService;
+import com.brainzone.enrollment.entity.PlaybackSession;
+import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
+import com.brainzone.enrollment.dto.request.HeartbeatRequest;
+import com.brainzone.enrollment.dto.response.HeartbeatResponse;
+import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -23,6 +41,9 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class EnrollmentServiceImpl implements EnrollmentService {
     private final EnrollmentRepository enrollmentRepository;
+    private final LessonProgressRepository lessonProgressRepository;
+    private final QuizProgressRepository quizProgressRepository;
+    private final StreamMutexService streamMutexService;
 
     @Override
     @Transactional
@@ -47,6 +68,10 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         }
 
         // 2. Tạo bản ghi ghi danh mới toanh (Tiến độ ban đầu 0%)
+
+        // TODO (OpenFeign): Sau này gọi courseClient.getCurriculum(courseId) lấy cờ isSequential thật và đề cương
+        // TODO (Database Batch): Tự động tạo trước danh sách lesson_progress và quiz_progress ban đầu
+        // TODO (RabbitMQ Outbox): Ghi outbox_events sự kiện "ENROLLMENT_CREATED"
         Enrollment newEnrollment = Enrollment.builder()
                 .studentId(studentId)
                 .courseId(courseId)
@@ -76,5 +101,239 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         return enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId)
                 .map(CourseEnrollmentStatusResponse::fromEntity)
                 .orElseGet(() -> CourseEnrollmentStatusResponse.notEnrolled(courseId));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public CourseProgressResponse getCourseProgress(UUID studentId, UUID courseId) {
+        log.info("Fetching course progress: studentId={}, courseId={}", studentId, courseId);
+
+        //1. Kiểm tra quyền ghi danh
+        Enrollment enrollment = enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId)
+                .filter(e -> e.getStatus() == EnrollmentStatus.ACTIVE || e.getStatus() == EnrollmentStatus.COMPLETED)
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+
+        //2. Lấy danh sách tiến độ từ CSDL
+        List<LessonProgress> lessonList = lessonProgressRepository.findByEnrollmentIdOrderByLessonOrderAsc(enrollment.getId());
+        List<QuizProgress> quizList = quizProgressRepository.findByEnrollmentIdOrderByItemOrderAsc(enrollment.getId());
+
+        //3. Tìm bài học dang dở gần nhất
+        UUID lastAccessedLessonId = lessonProgressRepository
+                .findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(enrollment.getId(), LessonProgressStatus.IN_PROGRESS)
+                .map(LessonProgress::getLessonId)
+                .orElseGet(() -> lessonList.isEmpty() ? null : lessonList.get(0).getLessonId());
+
+        //4. Thuật toán tình cờ mở khóa tuần tự
+        boolean isSequential = Boolean.TRUE.equals(enrollment.getIsSequential());
+
+        //Tạo helper record để sắp xếp chung bài học và quiz theo thứ tự toàn cục (order)
+        record ProgressItem(Integer order, boolean isLesson, Object entity, boolean isCompleted) {}
+
+        List<ProgressItem> unifiedItems = new java.util.ArrayList<>();
+        for (LessonProgress lp : lessonList) {
+            boolean completed = lp.getStatus() == LessonProgressStatus.COMPLETED;
+            unifiedItems.add(new ProgressItem(lp.getLessonOrder(), true, lp, completed));
+        }
+
+        for (QuizProgress qp : quizList) {
+            boolean completed = Boolean.TRUE.equals(qp.getPassed());
+            unifiedItems.add(new ProgressItem(qp.getItemOrder(), false, qp, completed));
+        }
+
+        unifiedItems.sort(java.util.Comparator.comparing(ProgressItem::order));
+
+        //Duyệt qua chuỗi bài học: bài đầu tiên luôn mở; bài sau chỉ mở nếu bài trước đã hoàn thành
+        java.util.Map<UUID, Boolean> unlockMap = new java.util.HashMap<>();
+        boolean previousCompleted = true;
+
+        for (ProgressItem item : unifiedItems) {
+            boolean unlocked;
+            if (!isSequential) {
+                unlocked = true; //Mode tự do
+            } else {
+                unlocked = previousCompleted; //Tuần tự;
+                previousCompleted = previousCompleted && item.isCompleted();
+            }
+
+            if (item.isLesson()){
+                unlockMap.put(((LessonProgress) item.entity()).getId(), unlocked);
+            } else {
+                unlockMap.put(((QuizProgress) item.entity()).getId(), unlocked);
+            }
+        }
+
+        //5. Map sang DTO phản hồi
+        List<LessonProgressItemResponse> lessonResponses = lessonList.stream()
+                .map(lp -> LessonProgressItemResponse.fromEntity(lp, unlockMap.getOrDefault(lp.getId(), true)))
+                .toList();
+
+        List<QuizProgressItemResponse> quizResponses = quizList.stream()
+                .map(qp -> QuizProgressItemResponse.fromEntity(qp, unlockMap.getOrDefault(qp.getId(), true)))
+                .toList();
+        
+        return CourseProgressResponse.builder()
+                .enrollmentId(enrollment.getId())
+                .courseId(enrollment.getCourseId())
+                .status(enrollment.getStatus())
+                .isSequential(enrollment.getIsSequential())
+                .progressPercent(enrollment.getProgressPercent())
+                .enrolledAt(enrollment.getCreatedAt())
+                .lastAccessedAt(enrollment.getLastAccessedAt())
+                .lastAccessedLessonId(lastAccessedLessonId)
+                .lessons(lessonResponses)
+                .quizzes(quizResponses)
+                .build();
+    }
+
+    @Override
+    @Transactional
+    public PlaybackSessionResponse createPlaybackSession(UUID studentId, UUID lessonId, String deviceId) {
+        log.info("Creating playback session: studentId={}, lessonId={}, deviceId={}", studentId, lessonId, deviceId);
+
+        // 1. Học viên đã có mục tiến độ bài học chưa?
+        // TODO (OpenFeign): Nếu chưa có tiến độ (chưa ghi danh), sau này gọi courseClient.checkFreePreview(lessonId).
+        // Nếu bài cho xem thử thì vẫn cho qua và set cờ isFreePreview = true!
+        LessonProgress lessonProgress = lessonProgressRepository.findByStudentIdAndLessonId(studentId, lessonId)
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+
+        // 2. Chiếm quyền phát độc quyền trên Redis Mutex
+        PlaybackSession session = streamMutexService.acquireSession(studentId, lessonId, deviceId);
+
+        // 3. Lấy URL video (Mock tạm URL cục bộ khi chưa nối Feign sang course-service)
+        //  TODO (OpenFeign): Sau này thay bằng courseClient.getStreamingUrl(lessonId, studentId) để lấy Pre-signed URL thật từ MinIO
+        String mockPlaybackUrl = "https://storage.lms.internal/lms-videos-private/lessons/" + lessonId + ".mp4";
+
+        // 4. Trả về thông tin phát kèm mốc dừng lần trước (lastPositionSeconds) để tua video
+        return PlaybackSessionResponse.builder()
+                .lessonId(lessonId)
+                .sessionId(session.getSessionId())
+                .videoSourceType("MINIO")
+                .playbackUrl(mockPlaybackUrl)
+                .lastStopPosition(lessonProgress.getLastPositionSeconds())
+                .durationSeconds(lessonProgress.getDurationSeconds())
+                .heartbeatIntervalSeconds(10)
+                .isFreePreview(false)
+                .build();
+    }
+
+    @Override
+    @Transactional
+    public HeartbeatResponse processHeartbeat(UUID studentId, UUID lessonId, HeartbeatRequest request) {
+        log.debug("Processing heartbeat: studentId={}, lessonId={}, pos={}",
+                studentId, lessonId, request.getCurrentPositionSeconds());
+
+        // 1. Gia hạn Redis Mutex & Phát hiện xung đột bị máy khác chiếm quyền
+        // Nếu sessionId/deviceId không khớp, StreamMutexService sẽ tự động quăng 409 STREAM_TAKEN_OVER!
+        streamMutexService.processHeartbeat(studentId, lessonId, request.getDeviceId(), request.getSessionId());
+
+        // 2. Lấy bản ghi tiến độ bài học của học viên
+        LessonProgress lessonProgress = lessonProgressRepository.findByStudentIdAndLessonId(studentId, lessonId)
+            .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+        
+        // 3. Cập nhật vị trí xem hiện tại & tích lũy thời lượng xem thực tế (chống tua lùi)
+        lessonProgress.setLastPositionSeconds(request.getCurrentPositionSeconds());
+        lessonProgress.setDurationSeconds(request.getDurationSeconds());
+        int updatedWatchedSeconds = Math.max(lessonProgress.getWatchedSeconds(), request.getCurrentPositionSeconds());
+        lessonProgress.setWatchedSeconds(updatedWatchedSeconds);
+
+        // 4. Kiểm tra ngưỡng hoàn thành 90% video
+        boolean isNewlyCompleted = false;
+        if (lessonProgress.getStatus() != LessonProgressStatus.COMPLETED) {
+            double thresholdSeconds = request.getDurationSeconds() * 0.9;
+            if (updatedWatchedSeconds >= thresholdSeconds) {
+                lessonProgress.setStatus(LessonProgressStatus.COMPLETED);
+                lessonProgress.setCompletedAt(OffsetDateTime.now());
+                isNewlyCompleted = true;
+                log.info("Lesson COMPLETED by 90% threshold! studentId={}, lessonId={}", studentId, lessonId);
+            } else {
+                lessonProgress.setStatus(LessonProgressStatus.IN_PROGRESS);
+            }
+        }
+        lessonProgressRepository.save(lessonProgress);
+
+        // 5. Nếu vừa hoàn thành bài học, tính toán lại % tiến độ tổng thể của khóa học
+        if (isNewlyCompleted) {
+            recalculateCourseProgress(lessonProgress.getEnrollmentId());
+        }
+
+        return HeartbeatResponse.builder()
+                .acknowledged(true)
+                .nextHeartbeatSeconds(10)
+                .isCompleted(lessonProgress.getStatus() == LessonProgressStatus.COMPLETED)
+                .build();
+    }
+
+    // Hàm phụ tính toán lại % tiến độ khóa học và thẩm định điều kiện hoàn thành 100%
+    private Enrollment recalculateCourseProgress(UUID enrollmentId) {
+        return enrollmentRepository.findById(enrollmentId).map(enrollment -> {
+            long totalLessons = lessonProgressRepository.countByEnrollmentId(enrollmentId);
+
+            if (totalLessons > 0) {
+                long completedLessons = lessonProgressRepository.countByEnrollmentIdAndStatus(
+                    enrollmentId, LessonProgressStatus.COMPLETED);
+                BigDecimal percent = BigDecimal.valueOf(completedLessons)
+                        .multiply(BigDecimal.valueOf(100))
+                        .divide(BigDecimal.valueOf(totalLessons), 2, RoundingMode.HALF_UP);
+                enrollment.setProgressPercent(percent);
+
+                // Nếu đạt 100%, tự động đánh dấu hoàn thành khóa học
+                if (percent.compareTo(BigDecimal.valueOf(100)) >= 0) {
+                    enrollment.setStatus(EnrollmentStatus.COMPLETED);
+                    enrollment.setCompletedAt(OffsetDateTime.now());
+                    log.info("Course COMPLETED 100%! enrollmentId={}", enrollmentId);
+                }
+
+                Enrollment saved = enrollmentRepository.save(enrollment);
+                log.info("Updated course progress: enrollmentId={}, percent={}%", enrollmentId, percent);
+                return saved;
+            }
+            return enrollment;
+        }).orElse(null);
+    }
+
+    @Override
+    @Transactional
+    public LessonCompleteResponse completeLesson(UUID studentId, UUID lessonId) {
+        log.info("Completing lesson: studentId={}, lessonId={}", studentId, lessonId);
+
+        // 1. Lấy bản ghi tiến độ bài học của học viên
+        LessonProgress lessonProgress = lessonProgressRepository.findByStudentIdAndLessonId(studentId, lessonId)
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+
+        // 2. Đánh dấu hoàn thành
+        if (lessonProgress.getStatus() != LessonProgressStatus.COMPLETED) {
+            lessonProgress.setStatus(LessonProgressStatus.COMPLETED);
+            lessonProgress.setCompletedAt(OffsetDateTime.now());
+
+            // Nếu là bài video, đẩy thời lượng xem lên tối đa
+            if (lessonProgress.getDurationSeconds() != null && lessonProgress.getDurationSeconds() > 0) {
+                lessonProgress.setWatchedSeconds(
+                    Math.max(lessonProgress.getWatchedSeconds(), lessonProgress.getDurationSeconds())
+                );
+                lessonProgress.setLastPositionSeconds(lessonProgress.getDurationSeconds());
+            }
+            lessonProgressRepository.save(lessonProgress);
+        }
+
+        // 3. Tính toán lại % tiến độ của khóa học
+        Enrollment enrollment = recalculateCourseProgress(lessonProgress.getEnrollmentId());
+        BigDecimal progressPercent = enrollment != null ? enrollment.getProgressPercent() : BigDecimal.ZERO;
+        boolean isCourseCompleted = enrollment != null && enrollment.getStatus() == EnrollmentStatus.COMPLETED;
+
+        // 4. Tìm bài học liền kề tiếp theo được mở khóa
+        UUID nextUnlockedLessonId = lessonProgressRepository
+                .findFirstByEnrollmentIdAndLessonOrderGreaterThanOrderByLessonOrderAsc(
+                    lessonProgress.getEnrollmentId(), lessonProgress.getLessonOrder())
+                .map(LessonProgress::getLessonId)
+                .orElse(null);
+
+        // 5. Trả về DTO
+        return LessonCompleteResponse.builder()
+                .lessonId(lessonId)
+                .lessonStatus(LessonProgressStatus.COMPLETED)
+                .progressPercent(progressPercent)
+                .nextUnlockedLessonId(nextUnlockedLessonId)
+                .isCourseCompleted(isCourseCompleted)
+                .build();
     }
 }

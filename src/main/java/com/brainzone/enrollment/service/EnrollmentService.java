@@ -3,6 +3,11 @@ package com.brainzone.enrollment.service;
 import java.util.UUID;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
+import com.brainzone.enrollment.dto.response.CourseProgressResponse;
+import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
+import com.brainzone.enrollment.dto.request.HeartbeatRequest;
+import com.brainzone.enrollment.dto.response.HeartbeatResponse; 
+import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 
 public interface EnrollmentService {
     EnrollmentResult enrollCourse(UUID studentId, UUID courseId);
@@ -11,4 +16,12 @@ public interface EnrollmentService {
     record EnrollmentResult(EnrollmentResponse data, boolean isNewlyCreated) {}
 
     CourseEnrollmentStatusResponse getEnrollmentStatus(UUID studentId, UUID courseId);
+
+    CourseProgressResponse getCourseProgress(UUID studentId, UUID courseId);
+
+    PlaybackSessionResponse createPlaybackSession(UUID studentId, UUID lessonId, String deviceId);
+
+    HeartbeatResponse processHeartbeat(UUID studentId, UUID lessonId, com.brainzone.enrollment.dto.request.HeartbeatRequest request);
+
+    LessonCompleteResponse completeLesson(UUID studentId, UUID lessonId);
 }

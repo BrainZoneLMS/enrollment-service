@@ -11,6 +11,11 @@ import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.service.EnrollmentService;
 import com.brainzone.enrollment.service.EnrollmentService.EnrollmentResult;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
+import com.brainzone.enrollment.dto.response.CourseProgressResponse;
+import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
+import com.brainzone.enrollment.dto.request.HeartbeatRequest;
+import com.brainzone.enrollment.dto.response.HeartbeatResponse;
+import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -60,6 +65,80 @@ public class EnrollmentController {
                 : DEFAULT_LOCAL_STUDENT_ID;
 
         CourseEnrollmentStatusResponse response = enrollmentService.getEnrollmentStatus(studentId, courseId);
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
+    /**
+     * Endpoint: GET /api/v1/courses/{courseId}/progress
+     * Lấy toàn bộ cây tiến độ bài học & quiz kèm trạng thái mở khóa tuần tự
+     */
+    @GetMapping("/{courseId}/progress")
+    public ResponseEntity<ApiResponse<CourseProgressResponse>> getCourseProgress(
+            @PathVariable UUID courseId,
+            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+    ){
+        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
+                ? UUID.fromString(userIdHeader)
+                : DEFAULT_LOCAL_STUDENT_ID;
+
+        CourseProgressResponse response = enrollmentService.getCourseProgress(studentId, courseId);
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
+    /**
+     * Endpoint: POST /api/v1/lessons/{lessonId}/playback-session
+     * Khởi tạo phiên phát video, chiếm khóa Redis Mutex chống xem đồng thời
+     */
+    @PostMapping("/lessons/{lessonId}/playback-session")
+    public ResponseEntity<ApiResponse<PlaybackSessionResponse>> createPlaybackSession(
+            @PathVariable UUID lessonId,
+            @RequestBody @jakarta.validation.Valid com.brainzone.enrollment.dto.request.PlaybackSessionRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+    ) {
+        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
+                ? UUID.fromString(userIdHeader)
+                : DEFAULT_LOCAL_STUDENT_ID;
+
+        PlaybackSessionResponse response = enrollmentService.createPlaybackSession(
+                studentId,
+                lessonId,
+                request.getDeviceId()
+        );
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
+    /**
+     * Endpoint: POST /api/v1/lessons/{lessonId}/heartbeat
+     * Duy trì nhịp tim phiên phát độc quyền & đồng bộ mốc xem video
+     */
+    @PostMapping("/lessons/{lessonId}/heartbeat")
+    public ResponseEntity<ApiResponse<HeartbeatResponse>> processHeartbeat(
+            @PathVariable UUID lessonId,
+            @RequestBody @jakarta.validation.Valid HeartbeatRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+    ) {
+        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
+                ? UUID.fromString(userIdHeader)
+                : DEFAULT_LOCAL_STUDENT_ID;
+
+        HeartbeatResponse response = enrollmentService.processHeartbeat(studentId, lessonId, request);
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
+    /**
+     * Endpoint: POST /api/v1/courses/lessons/{lessonId}/complete
+     * Đánh dấu hoàn thành bài học (Reading hoặc Video) & mở khóa bài tiếp theo
+     */
+    @PostMapping("/lessons/{lessonId}/complete")
+    public ResponseEntity<ApiResponse<LessonCompleteResponse>> completeLesson(
+        @PathVariable UUID lessonId,
+        @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+    ) {
+        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
+                ? UUID.fromString(userIdHeader)
+                : DEFAULT_LOCAL_STUDENT_ID;
+
+        LessonCompleteResponse response = enrollmentService.completeLesson(studentId, lessonId);
         return ResponseEntity.ok(ApiResponse.ok(response));
     }
 }
