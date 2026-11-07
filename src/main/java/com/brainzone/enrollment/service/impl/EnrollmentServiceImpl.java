@@ -6,6 +6,8 @@ import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,6 +34,9 @@ import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
 import com.brainzone.enrollment.dto.response.HeartbeatResponse;
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
+import com.brainzone.enrollment.enums.LessonType;
+import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
+import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -334,6 +339,79 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                 .progressPercent(progressPercent)
                 .nextUnlockedLessonId(nextUnlockedLessonId)
                 .isCourseCompleted(isCourseCompleted)
+                .build();
+    }
+
+    @Override
+    @Transactional
+    public OfflineProgressSyncResponse syncOfflineProgress(UUID studentId, OfflineProgressSyncRequest request) {
+        log.info("Syncing offline progress: studentId={}, courseId={}, itemsCount={}",
+                studentId, request.getCourseId(), request.getSyncItems().size());
+
+        // 1. Kiểm tra học viên có đang ghi danh khóa học này không
+        Enrollment enrollment = enrollmentRepository.findByStudentIdAndCourseId(studentId, request.getCourseId())
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+
+        // 2. Lấy toàn bộ tiến độ bài học của học viên trong khóa học
+        List<LessonProgress> currentProgressList = lessonProgressRepository
+                .findByEnrollmentIdOrderByLessonOrderAsc(enrollment.getId());
+
+        Map<UUID, LessonProgress> progressMap = currentProgressList.stream()
+                .collect(Collectors.toMap(LessonProgress::getLessonId, lp -> lp));
+
+        // 3. Nếu có bất kỳ lessonId nào không thuộc khóa học -> Ném 400 và Rollback toàn bộ
+        for (OfflineProgressSyncRequest.SyncItem item : request.getSyncItems()) {
+            if (!progressMap.containsKey(item.getLessonId())) {
+                log.warn("Invalid sync item: lessonId={} not found in courseId={}", item.getLessonId(), request.getCourseId());
+                throw new EnrollmentException(EnrollmentErrorCode.INVALID_SYNC_PAYLOAD);
+            }
+        }
+
+        // 4. Chống lùi tiến độ
+        int syncedCount = 0;
+        for (OfflineProgressSyncRequest.SyncItem item : request.getSyncItems()) {
+            LessonProgress lp = progressMap.get(item.getLessonId());
+
+            if (lp.getLessonType() == LessonType.VIDEO) {
+                // Với Video: Cập nhật vị trí xem mới nhất và tích lũy thời lượng xem thực tế
+                int newPosition = item.getLastPositionSeconds() != null ? item.getLastPositionSeconds() : 0;
+                int newDuration = item.getDurationSeconds() != null ? item.getDurationSeconds() : lp.getDurationSeconds();
+                lp.setDurationSeconds(newDuration);
+                lp.setLastPositionSeconds(newPosition);
+
+                int updatedWatched = Math.max(lp.getWatchedSeconds(), newPosition);
+                lp.setWatchedSeconds(updatedWatched);
+
+                // Kiểm tra ngưỡng 90% hoàn thành video
+                if (lp.getStatus() != LessonProgressStatus.COMPLETED && newDuration > 0) {
+                    if (updatedWatched >= newDuration * 0.9) {
+                        lp.setStatus(LessonProgressStatus.COMPLETED);
+                        lp.setCompletedAt(item.getClientTimestamp() != null ? item.getClientTimestamp() : OffsetDateTime.now());
+                    } else if (updatedWatched > 0) {
+                        lp.setStatus(LessonProgressStatus.IN_PROGRESS);
+                    }
+                }
+            } else {
+                // Với bài Reading: Nếu cờ isCompleted = true thì đánh dấu hoàn thành
+                if (Boolean.TRUE.equals(item.getIsCompleted())) {
+                    lp.setStatus(LessonProgressStatus.COMPLETED);
+                    lp.setCompletedAt(item.getClientTimestamp() != null ? item.getClientTimestamp() : OffsetDateTime.now());
+                }
+            }
+            lessonProgressRepository.save(lp);
+            syncedCount++;
+        }
+
+        // 5. Tính toán lại % tiến độ tổng thể của khóa học
+        Enrollment updatedEnrollment = recalculateCourseProgress(enrollment.getId());
+        BigDecimal progressPercent = updatedEnrollment != null ? updatedEnrollment.getProgressPercent() : enrollment.getProgressPercent();
+        boolean isCourseCompleted = updatedEnrollment != null && updatedEnrollment.getStatus() == EnrollmentStatus.COMPLETED;
+
+        return OfflineProgressSyncResponse.builder()
+                .syncedCount(syncedCount)
+                .courseProgressPercent(progressPercent)
+                .isCourseCompleted(isCourseCompleted)
+                .syncedAt(OffsetDateTime.now())
                 .build();
     }
 }

@@ -16,6 +16,8 @@ import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
 import com.brainzone.enrollment.dto.response.HeartbeatResponse;
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
+import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
+import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -139,6 +141,23 @@ public class EnrollmentController {
                 : DEFAULT_LOCAL_STUDENT_ID;
 
         LessonCompleteResponse response = enrollmentService.completeLesson(studentId, lessonId);
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
+    /**
+     * Endpoint: POST /api/v1/courses/progress/sync
+     * Đồng bộ tiến độ ngoại tuyến hàng loạt khi có mạng trở lại (Tối đa 50 bài/lần)
+     */
+    @PostMapping("/progress/sync")
+    public ResponseEntity<ApiResponse<OfflineProgressSyncResponse>> syncOfflineProgress(
+            @RequestBody @jakarta.validation.Valid OfflineProgressSyncRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+    ) {
+        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
+                ? UUID.fromString(userIdHeader)
+                : DEFAULT_LOCAL_STUDENT_ID;
+
+        OfflineProgressSyncResponse response = enrollmentService.syncOfflineProgress(studentId, request);
         return ResponseEntity.ok(ApiResponse.ok(response));
     }
 }

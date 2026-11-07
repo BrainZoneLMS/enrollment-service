@@ -8,6 +8,8 @@ import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
 import com.brainzone.enrollment.dto.response.HeartbeatResponse; 
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
+import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
+import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
 
 public interface EnrollmentService {
     EnrollmentResult enrollCourse(UUID studentId, UUID courseId);
@@ -24,4 +26,6 @@ public interface EnrollmentService {
     HeartbeatResponse processHeartbeat(UUID studentId, UUID lessonId, com.brainzone.enrollment.dto.request.HeartbeatRequest request);
 
     LessonCompleteResponse completeLesson(UUID studentId, UUID lessonId);
+
+    OfflineProgressSyncResponse syncOfflineProgress(UUID studentId, OfflineProgressSyncRequest request);
 }
