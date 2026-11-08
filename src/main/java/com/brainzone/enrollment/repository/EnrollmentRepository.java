@@ -21,4 +21,7 @@ public interface EnrollmentRepository extends JpaRepository<Enrollment, UUID> {
 
     //Lấy danh sách khóa học mà 1 học viên đã ghi danh (có phân trang)
     Page<Enrollment> findByStudentId(UUID studentId, Pageable pageable);
+
+    // Lấy danh sách khóa học của học viên có lọc theo trạng thái kèm phân trang
+    Page<Enrollment> findByStudentIdAndStatus(UUID studentId, EnrollmentStatus status, Pageable pageable);
 }

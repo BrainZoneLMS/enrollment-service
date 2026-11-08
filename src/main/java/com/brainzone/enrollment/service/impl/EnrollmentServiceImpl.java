@@ -9,6 +9,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -25,6 +27,7 @@ import com.brainzone.enrollment.entity.QuizProgress;
 import com.brainzone.enrollment.enums.LessonProgressStatus;
 import com.brainzone.enrollment.dto.response.CourseProgressResponse;
 import com.brainzone.enrollment.dto.response.LessonProgressItemResponse;
+import com.brainzone.enrollment.dto.response.MyEnrollmentItemResponse;
 import com.brainzone.enrollment.dto.response.QuizProgressItemResponse;
 import com.brainzone.enrollment.exception.EnrollmentErrorCode;
 import com.brainzone.enrollment.exception.EnrollmentException;
@@ -413,5 +416,41 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                 .isCourseCompleted(isCourseCompleted)
                 .syncedAt(OffsetDateTime.now())
                 .build();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Page<MyEnrollmentItemResponse> getMyEnrollments(UUID studentId, EnrollmentStatus status, Pageable pageable) {
+        log.info("Fetching my enrollments: studentId={}, status={}, page={}", studentId, status, pageable.getPageNumber());
+        
+        // 1. Phân trang lấy các lượt ghi danh (có lọc theo trạng thái nếu có truyền vào)
+        Page<Enrollment> enrollmentPage = (status != null)
+            ? enrollmentRepository.findByStudentIdAndStatus(studentId, status, pageable)
+            : enrollmentRepository.findByStudentId(studentId, pageable);
+        
+        // 2. Chuyển đổi từng Enrollment sang DTO kèm thông tin bài học gần nhất để vẽ nút "Học tiếp"
+        return enrollmentPage.map(enrollment -> {
+            MyEnrollmentItemResponse.LastLessonInfo lastLesson = lessonProgressRepository
+                    .findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(enrollment.getId(), LessonProgressStatus.IN_PROGRESS)
+                    .or(() -> lessonProgressRepository.findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(enrollment.getId(),
+                    LessonProgressStatus.COMPLETED))
+                    .map(lp -> MyEnrollmentItemResponse.LastLessonInfo.builder()
+                            .lessonId(lp.getLessonId())
+                            .lastPositionSeconds(lp.getLastPositionSeconds())
+                            .durationSeconds(lp.getDurationSeconds())
+                            .build())
+                    .orElse(null);
+
+            return MyEnrollmentItemResponse.builder()
+                    .enrollmentId(enrollment.getId())
+                    .courseId(enrollment.getCourseId())
+                    .status(enrollment.getStatus())
+                    .progressPercent(enrollment.getProgressPercent())
+                    .enrolledAt(enrollment.getCreatedAt())
+                    .lastAccessedAt(enrollment.getLastAccessedAt())
+                    .lastLesson(lastLesson)
+                    .certificate(null)
+                    .build();
+        });
     }
 }

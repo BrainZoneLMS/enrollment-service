@@ -1,15 +1,21 @@
 package com.brainzone.enrollment.service;
 
 import java.util.UUID;
+
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
 import com.brainzone.enrollment.dto.response.CourseProgressResponse;
 import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
+import com.brainzone.enrollment.enums.EnrollmentStatus;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
 import com.brainzone.enrollment.dto.response.HeartbeatResponse; 
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
 import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
+import com.brainzone.enrollment.dto.response.MyEnrollmentItemResponse;
 
 public interface EnrollmentService {
     EnrollmentResult enrollCourse(UUID studentId, UUID courseId);
@@ -28,4 +34,6 @@ public interface EnrollmentService {
     LessonCompleteResponse completeLesson(UUID studentId, UUID lessonId);
 
     OfflineProgressSyncResponse syncOfflineProgress(UUID studentId, OfflineProgressSyncRequest request);
+
+    Page<MyEnrollmentItemResponse> getMyEnrollments(UUID studentId, EnrollmentStatus status, Pageable pageable);
 }
