@@ -1,0 +1,22 @@
+info:
+  name: 10. Internal Check Enrollment
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: http://localhost:8083/internal/enrollments/check?studentId=99999999-9999-9999-9999-999999999999&courseId=3fa85f64-5717-4562-b3fc-2c963f66afa6
+  params:
+    - name: studentId
+      value: 99999999-9999-9999-9999-999999999999
+      type: query
+    - name: courseId
+      value: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+      type: query
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

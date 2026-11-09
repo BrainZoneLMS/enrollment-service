@@ -9,6 +9,7 @@ import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
 import com.brainzone.enrollment.dto.response.CourseProgressResponse;
+import com.brainzone.enrollment.dto.response.EnrollmentCheckResponse;
 import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
 import com.brainzone.enrollment.enums.EnrollmentStatus;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
@@ -39,4 +40,6 @@ public interface EnrollmentService {
     Page<MyEnrollmentItemResponse> getMyEnrollments(UUID studentId, EnrollmentStatus status, Pageable pageable);
 
     CertificateResponse getCertificate(UUID certificateUuid);
+
+    EnrollmentCheckResponse checkEnrollment(UUID studentId, UUID courseId, UUID quizId);
 }

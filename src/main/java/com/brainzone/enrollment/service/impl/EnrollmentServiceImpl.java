@@ -30,6 +30,7 @@ import com.brainzone.enrollment.entity.LessonProgress;
 import com.brainzone.enrollment.entity.QuizProgress;
 import com.brainzone.enrollment.enums.LessonProgressStatus;
 import com.brainzone.enrollment.dto.response.CourseProgressResponse;
+import com.brainzone.enrollment.dto.response.EnrollmentCheckResponse;
 import com.brainzone.enrollment.dto.response.LessonProgressItemResponse;
 import com.brainzone.enrollment.dto.response.MyEnrollmentItemResponse;
 import com.brainzone.enrollment.dto.response.QuizProgressItemResponse;
@@ -485,5 +486,83 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                 .pdfStatus(cert.getPdfStatus())
                 .downloadUrl(downloadUrl)
                 .build();
+    }
+
+    @Override 
+    @Transactional(readOnly = true)
+    public EnrollmentCheckResponse checkEnrollment(UUID studentId, UUID courseId, UUID quizId) {
+        log.info("Checking internal enrollment: studentId={}, courseId={}, quizId={}", studentId, courseId, quizId);
+
+        // 1. Kiểm tra học viên có đăng ký khóa học này không
+        Optional<Enrollment> enrollmentOpt = enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId);
+        if (enrollmentOpt.isEmpty() || enrollmentOpt.get().getStatus() == EnrollmentStatus.CANCELLED) {
+            return new EnrollmentCheckResponse(false, null, BigDecimal.ZERO, false, "NOT_ENROLLED", null);
+        }
+
+        Enrollment enrollment = enrollmentOpt.get();
+
+        // 2. Nếu không hỏi bài quiz nào cụ thể (ví dụ Community Service gọi check quyền review/Q&A)
+        if (quizId == null) {
+            return new EnrollmentCheckResponse(
+                true,
+                enrollment.getStatus().name(),
+                enrollment.getProgressPercent(),
+                true,
+                null,
+                enrollment.getCreatedAt().toInstant()
+            );
+        }
+
+        // 3. Nếu có hỏi bài Quiz (Assessment Service gọi để kiểm tra quyền thi)
+        // Nếu khóa học ở chế độ tự do (không tuần tự) -> Mở khóa luôn
+        if (!Boolean.TRUE.equals(enrollment.getIsSequential())) {
+            return new EnrollmentCheckResponse(
+                true,
+                enrollment.getStatus().name(),
+                enrollment.getProgressPercent(),
+                true,
+                null,
+                enrollment.getCreatedAt().toInstant()
+            );
+        }
+
+        // 4. Nếu khóa học ở chế độ tuần tự -> Thẩm định điều kiện mở khóa tuần tự
+        Optional<QuizProgress> targetQuizOpt = quizProgressRepository.findByEnrollmentIdAndQuizId(enrollment.getId(), quizId);
+        if (targetQuizOpt.isEmpty()) {
+            return new EnrollmentCheckResponse(
+                true,
+                enrollment.getStatus().name(),
+                enrollment.getProgressPercent(),
+                false,
+                "QUIZ_NOT_FOUND",
+                enrollment.getCreatedAt().toInstant()
+            );
+        }
+
+        QuizProgress targetQuiz = targetQuizOpt.get();
+
+        // Kiểm tra xem tất cả các bài học có thứ tự đứng trước quiz này đã hoàn thành chưa
+        List<LessonProgress> previousLessons = lessonProgressRepository.findByEnrollmentIdOrderByLessonOrderAsc(enrollment.getId());
+        boolean allPreviousLessonsCompleted = previousLessons.stream()
+                .filter(lp -> lp.getLessonOrder() < targetQuiz.getItemOrder())
+                .allMatch(lp -> lp.getStatus() == LessonProgressStatus.COMPLETED);
+
+        // Kiểm tra xem tất cả các bài quiz có thứ tự đứng trước quiz này đã pass chưa
+        List<QuizProgress> previousQuizzes = quizProgressRepository.findByEnrollmentIdOrderByItemOrderAsc(enrollment.getId());
+        boolean allPreviousQuizzesPassed = previousQuizzes.stream()
+                .filter(qp -> qp.getItemOrder() < targetQuiz.getItemOrder())
+                .allMatch(qp -> Boolean.TRUE.equals(qp.getPassed()));
+        
+        boolean isUnlocked = allPreviousLessonsCompleted && allPreviousQuizzesPassed;
+        String lockedReason = isUnlocked ? null : "PREVIOUS_LESSON_INCOMPLETE";
+
+        return new EnrollmentCheckResponse(
+            true,
+            enrollment.getStatus().name(),
+            enrollment.getProgressPercent(),
+            isUnlocked,
+            lockedReason,
+            enrollment.getCreatedAt().toInstant()
+        );
     }
 }
