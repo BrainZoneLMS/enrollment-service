@@ -15,10 +15,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
+import com.brainzone.enrollment.entity.Certificate;
 import com.brainzone.enrollment.entity.Enrollment;
+import com.brainzone.enrollment.enums.CertificatePdfStatus;
 import com.brainzone.enrollment.enums.EnrollmentStatus;
+import com.brainzone.enrollment.repository.CertificateRepository;
 import com.brainzone.enrollment.repository.EnrollmentRepository;
 import com.brainzone.enrollment.service.EnrollmentService;
+import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
 import com.brainzone.enrollment.repository.LessonProgressRepository;
 import com.brainzone.enrollment.repository.QuizProgressRepository;
@@ -52,6 +56,7 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     private final LessonProgressRepository lessonProgressRepository;
     private final QuizProgressRepository quizProgressRepository;
     private final StreamMutexService streamMutexService;
+    private final CertificateRepository certificateRepository;
 
     @Override
     @Transactional
@@ -452,5 +457,33 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                     .certificate(null)
                     .build();
         });
+    }
+
+    @Override 
+    @Transactional(readOnly = true)
+    public CertificateResponse getCertificate(UUID certificateUuid) {
+        log.info("Fetching certificate verification: certificateUuid={}", certificateUuid);
+
+        // 1. Tìm bản ghi chứng chỉ theo mã UUID công khai
+        Certificate cert = certificateRepository.findByCertificateUuid(certificateUuid)
+            .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.CERTIFICATE_NOT_FOUND));
+
+        // 2. Nếu trạng thái PDF đã READY thì tạo link tải
+        String downloadUrl = null;
+        if (cert.getPdfStatus() == CertificatePdfStatus.READY && cert.getPdfS3Key() != null) {
+            downloadUrl = "/api/v1/certificates/" + cert.getCertificateUuid() + "/download";
+        }
+
+        // 3. Trả về thông tin văn bằng
+        return CertificateResponse.builder()
+                .certificateUuid(cert.getCertificateUuid())
+                .courseId(cert.getCourseId())
+                .courseTitle(cert.getCourseTitle())
+                .studentId(cert.getStudentId())
+                .studentName(cert.getStudentName())
+                .issuedAt(cert.getIssuedAt())
+                .pdfStatus(cert.getPdfStatus())
+                .downloadUrl(downloadUrl)
+                .build();
     }
 }

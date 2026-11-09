@@ -6,6 +6,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
+import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
 import com.brainzone.enrollment.dto.response.CourseProgressResponse;
 import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
@@ -36,4 +37,6 @@ public interface EnrollmentService {
     OfflineProgressSyncResponse syncOfflineProgress(UUID studentId, OfflineProgressSyncRequest request);
 
     Page<MyEnrollmentItemResponse> getMyEnrollments(UUID studentId, EnrollmentStatus status, Pageable pageable);
+
+    CertificateResponse getCertificate(UUID certificateUuid);
 }
