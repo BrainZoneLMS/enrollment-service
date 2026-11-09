@@ -8,6 +8,7 @@ import org.springframework.data.domain.Pageable;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
+import com.brainzone.enrollment.dto.response.CourseMetricsResponse;
 import com.brainzone.enrollment.dto.response.CourseProgressResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentCheckResponse;
 import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
@@ -42,4 +43,6 @@ public interface EnrollmentService {
     CertificateResponse getCertificate(UUID certificateUuid);
 
     EnrollmentCheckResponse checkEnrollment(UUID studentId, UUID courseId, UUID quizId);
+
+    CourseMetricsResponse getCourseMetrics(UUID courseId);
 }

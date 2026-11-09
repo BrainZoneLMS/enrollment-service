@@ -24,6 +24,7 @@ import com.brainzone.enrollment.repository.EnrollmentRepository;
 import com.brainzone.enrollment.service.EnrollmentService;
 import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
+import com.brainzone.enrollment.dto.response.CourseMetricsResponse;
 import com.brainzone.enrollment.repository.LessonProgressRepository;
 import com.brainzone.enrollment.repository.QuizProgressRepository;
 import com.brainzone.enrollment.entity.LessonProgress;
@@ -564,5 +565,39 @@ public class EnrollmentServiceImpl implements EnrollmentService {
             lockedReason,
             enrollment.getCreatedAt().toInstant()
         );
+    }
+
+    @Override 
+    @Transactional(readOnly = true)
+    public CourseMetricsResponse getCourseMetrics(UUID courseId) {
+        log.info("Calculating instructor course metrics: courseId={}", courseId);
+
+        // 1. Thống kê số lượng ghi danh và phân loại trạng thái
+        long totalEnrolled = enrollmentRepository.countByCourseId(courseId);
+        long activeLearners = enrollmentRepository.countByCourseIdAndStatus(courseId, EnrollmentStatus.ACTIVE);
+        long completedCount = enrollmentRepository.countByCourseIdAndStatus(courseId, EnrollmentStatus.COMPLETED);
+
+        // 2. Tính tỷ lệ hoàn thành
+        BigDecimal completionRate = BigDecimal.ZERO;
+        if (totalEnrolled > 0) {
+            completionRate = BigDecimal.valueOf(completedCount)
+                .multiply(BigDecimal.valueOf(100))
+                .divide(BigDecimal.valueOf(totalEnrolled), 2, RoundingMode.HALF_UP);
+        }
+
+        // 3. Lấy tiến độ trung bình của khóa học
+        BigDecimal avgPercent = enrollmentRepository.getAverageProgressPercent(courseId);
+        BigDecimal averageProgress = (avgPercent != null)
+                ? avgPercent.setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
+
+        return CourseMetricsResponse.builder()
+                .courseId(courseId)
+                .totalEnrolled(totalEnrolled)
+                .activeLearners(activeLearners)
+                .completedCount(completedCount)
+                .completionRatePercent(completionRate)
+                .averageProgressPercent(averageProgress)
+                .build();
     }
 }
