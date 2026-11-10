@@ -2,6 +2,7 @@ package com.brainzone.enrollment.service.impl;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
@@ -11,6 +12,7 @@ import java.util.stream.Collectors;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -38,6 +40,7 @@ import com.brainzone.enrollment.dto.response.QuizProgressItemResponse;
 import com.brainzone.enrollment.exception.EnrollmentErrorCode;
 import com.brainzone.enrollment.exception.EnrollmentException;
 import com.brainzone.enrollment.service.StreamMutexService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.brainzone.enrollment.entity.PlaybackSession;
 import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
@@ -46,6 +49,7 @@ import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 import com.brainzone.enrollment.enums.LessonType;
 import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
 import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
+import com.brainzone.enrollment.dto.response.PlatformMetricsResponse;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -59,6 +63,8 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     private final QuizProgressRepository quizProgressRepository;
     private final StreamMutexService streamMutexService;
     private final CertificateRepository certificateRepository;
+    private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;
 
     @Override
     @Transactional
@@ -599,5 +605,53 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                 .completionRatePercent(completionRate)
                 .averageProgressPercent(averageProgress)
                 .build();
+    }
+
+    private static final String PLATFORM_METRICS_CACHE_KEY = "platform:metrics:summary";
+    private static final Duration PLATFORM_METRICS_TTL = Duration.ofSeconds(60);
+
+    @Override 
+    @Transactional (readOnly = true)
+    public PlatformMetricsResponse getPlatformMetrics() {
+        // 1. Kiểm tra Cache-Aside trên Redis trước
+        try {
+            String cachedJson = redisTemplate.opsForValue().get(PLATFORM_METRICS_CACHE_KEY);
+            if (cachedJson != null && !cachedJson.isBlank()) {
+                log.info("Platform metrics CACHE HIT! Returning from Redis (< 2ms)");
+                return objectMapper.readValue(cachedJson, PlatformMetricsResponse.class);
+            }
+        } catch (Exception e) {
+            log.warn("Redis cache read failed (Fail-Open), querying database: {}", e.getMessage());
+        }
+
+        // 2. Truy vấn Database PostgreSQL tính toán số liệu toàn sàn
+        log.info("Platform metrics CACHE MISS! Querying PostgreSQL database...");
+        long totalEnrollments = enrollmentRepository.count();
+        long totalCompletions = enrollmentRepository.countByStatus(EnrollmentStatus.COMPLETED);
+
+        BigDecimal completionRate = BigDecimal.ZERO;
+        if (totalEnrollments > 0) {
+            completionRate = BigDecimal.valueOf(totalCompletions)
+                    .multiply(BigDecimal.valueOf(100))
+                    .divide(BigDecimal.valueOf(totalEnrollments), 2, RoundingMode.HALF_UP);
+        }
+
+        PlatformMetricsResponse response = PlatformMetricsResponse.builder()
+                .totalEnrollments(totalEnrollments)
+                .totalCompletions(totalCompletions)
+                .platformCompletionRatePercent(completionRate)
+                .measuredAt(OffsetDateTime.now())
+                .build();
+
+        // 3. Ghi kết quả vào Redis Cache với thời hạn sống TTL 60 giây
+        try {
+            String jsonToCache = objectMapper.writeValueAsString(response);
+            redisTemplate.opsForValue().set(PLATFORM_METRICS_CACHE_KEY, jsonToCache, PLATFORM_METRICS_TTL);
+            log.info("Cached platform metrics to Redis with TTL: 60s");
+        } catch (Exception e) {
+            log.warn("Failed to write platform metrics to Redis cache: {}", e.getMessage());
+        }
+
+        return response;
     }
 }

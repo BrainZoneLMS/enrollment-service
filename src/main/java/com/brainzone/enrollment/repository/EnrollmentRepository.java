@@ -38,4 +38,6 @@ public interface EnrollmentRepository extends JpaRepository<Enrollment, UUID> {
     @Query("SELECT AVG(e.progressPercent) FROM Enrollment e WHERE e.courseId = :courseId")
     BigDecimal getAverageProgressPercent(@Param("courseId") UUID courseId);
     
+    // Đếm tổng số lượt hoàn thành toàn sàn (status = COMPLETED)
+    long countByStatus(EnrollmentStatus status);
 }

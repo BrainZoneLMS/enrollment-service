@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.brainzone.enrollment.dto.response.CourseMetricsResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentCheckResponse;
+import com.brainzone.enrollment.dto.response.PlatformMetricsResponse;
 import com.brainzone.enrollment.service.EnrollmentService;
 
 import lombok.RequiredArgsConstructor;
@@ -48,6 +49,16 @@ public class EnrollmentInternalController{
     ) {
         log.info("Internal course metrics request for courseId: {}", courseId);
         CourseMetricsResponse response = enrollmentService.getCourseMetrics(courseId);
+        return ResponseEntity.ok(response);
+    }
+
+    /**
+     * Endpoint: GET /internal/enrollments/metrics/platform
+     * Phục vụ Admin Dashboard lấy thống kê toàn hệ thống (Kèm Cache-Aside Redis TTL 60s)
+     */
+    @GetMapping("/metrics/platform")
+    public ResponseEntity<PlatformMetricsResponse> getPlatformMetrics() {
+        PlatformMetricsResponse response = enrollmentService.getPlatformMetrics();
         return ResponseEntity.ok(response);
     }
 }

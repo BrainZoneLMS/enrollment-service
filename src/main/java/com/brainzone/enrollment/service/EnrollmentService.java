@@ -18,6 +18,7 @@ import com.brainzone.enrollment.dto.response.HeartbeatResponse;
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
 import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
+import com.brainzone.enrollment.dto.response.PlatformMetricsResponse;
 import com.brainzone.enrollment.dto.response.MyEnrollmentItemResponse;
 
 public interface EnrollmentService {
@@ -45,4 +46,6 @@ public interface EnrollmentService {
     EnrollmentCheckResponse checkEnrollment(UUID studentId, UUID courseId, UUID quizId);
 
     CourseMetricsResponse getCourseMetrics(UUID courseId);
+
+    PlatformMetricsResponse getPlatformMetrics();
 }
