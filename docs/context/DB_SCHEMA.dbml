@@ -1,0 +1,202 @@
+// ============================================================================
+// ENROLLMENT & PROGRESS SERVICE (DES-SRV-04) — enrollment_db
+// PostgreSQL 16 | Port 8083 | 7 Bảng | Single Active Stream | Write-Behind | Outbox (ADR-002)
+// ============================================================================
+
+Project enrollment_service {
+  database_type: 'PostgreSQL'
+  Note: '''
+    # Enrollment & Progress Service Database (enrollment_db)
+    Quản lý ghi danh khóa học (1-Click Enrollment), đồng bộ tiến độ học tập đa nền tảng
+    (lesson_progress, quiz_progress), thực thi chặn phát đồng thời Single Active Stream (Redis Mutex),
+    lưu trữ snapshot hoàn thành khóa học (course_completions), phát hành chứng chỉ bất biến (certificates),
+    và hạ tầng Transactional Outbox / Idempotent Consumer.
+  '''
+}
+
+// ----------------------------------------------------------------------------
+// 1. QUẢN LÝ GHI DANH KHÓA HỌC (Aggregate Root)
+// ----------------------------------------------------------------------------
+Table enrollments {
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Khóa chính UUID định danh lượt ghi danh']
+  student_id uuid [not null, note: 'Logic FK -> auth_db.users (Học viên ghi danh)']
+  course_id uuid [not null, note: 'Logic FK -> course_db.courses (Khóa học ghi danh)']
+  status varchar(20) [not null, default: 'ACTIVE', note: 'CHECK: ACTIVE, COMPLETED, CANCELLED']
+  progress_percent numeric(5,2) [not null, default: 0.00, note: 'Tiến độ tổng thể 0.00 đến 100.00 (CHECK)']
+  is_sequential boolean [not null, default: false, note: 'Chế độ học tuần tự (UC-STU-04, FR-ENROLL-02; true = Sequential, false = Flexible)']
+  version int [not null, default: 0, note: 'Phiên bản khóa lạc quan (Optimistic Locking @Version)']
+  last_accessed_at timestamptz [note: 'Mốc thời gian học viên truy cập học gần nhất']
+  completed_at timestamptz [note: 'Thời điểm hoàn thành toàn bộ khóa học']
+  created_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm ghi danh khóa học']
+  updated_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm cập nhật trạng thái tiến độ']
+
+  indexes {
+    (student_id, course_id) [unique, name: 'idx_enrollments_student_course']
+    (student_id, status) [name: 'idx_enrollments_student_status']
+    (course_id, status) [name: 'idx_enrollments_course_status']
+  }
+
+  Note: 'Quản lý vòng đời và trạng thái ghi danh khóa học (Aggregate Root)'
+}
+
+// ----------------------------------------------------------------------------
+// 2. TIẾN ĐỘ BÀI HỌC (Video & Reading)
+// ----------------------------------------------------------------------------
+Table lesson_progress {
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Khóa chính định danh bản ghi tiến độ']
+  enrollment_id uuid [not null, note: 'Khóa ngoại tham chiếu bảng enrollments.id (CASCADE)']
+  student_id uuid [not null, note: 'Mã học viên (denormalize để query nhanh)']
+  course_id uuid [not null, note: 'Mã khóa học (denormalize)']
+  chapter_id uuid [note: 'Mã chương mục chứa bài học này']
+  lesson_id uuid [not null, note: 'Logic FK -> course_db.lessons']
+  lesson_order int [not null, default: 0, note: 'Thứ tự toàn cục của bài học trong đề cương (sequence_order)']
+  lesson_type varchar(20) [not null, default: 'VIDEO', note: 'CHECK: VIDEO, READING']
+  status varchar(20) [not null, default: 'NOT_STARTED', note: 'CHECK: NOT_STARTED, IN_PROGRESS, COMPLETED']
+  last_position_seconds int [not null, default: 0, note: 'Vị trí dừng phát gần nhất (tính bằng giây, CHECK >= 0)']
+  watched_seconds int [not null, default: 0, note: 'Thời lượng xem tích lũy thực tế chống tua (giây, CHECK >= 0)']
+  duration_seconds int [not null, default: 0, note: 'Tổng thời lượng bài giảng video (tính bằng giây, CHECK >= 0)']
+  completed_at timestamptz [note: 'Mốc thời gian hoàn thành bài học (>= 90%)']
+  created_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm khởi tạo bản ghi']
+  updated_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm cập nhật heartbeat/tiến độ cuối']
+
+  indexes {
+    (enrollment_id, lesson_id) [unique, name: 'idx_lesson_progress_enroll_lesson']
+    (student_id, lesson_id) [name: 'idx_lesson_progress_student_lesson']
+    (enrollment_id, lesson_order) [name: 'idx_lesson_progress_enroll_order']
+  }
+
+  Note: 'Ghi nhận chi tiết tiến độ học tập từng bài học (Video & Reading)'
+}
+
+Ref: lesson_progress.enrollment_id > enrollments.id [delete: cascade]
+
+// ----------------------------------------------------------------------------
+// 3. TIẾN ĐỘ BÀI THI QUIZ (Materialized Read-Model từ QUIZ_SUBMITTED)
+// ----------------------------------------------------------------------------
+Table quiz_progress {
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Khóa chính bản ghi tiến độ bài thi']
+  enrollment_id uuid [not null, note: 'Khóa ngoại tham chiếu bảng enrollments.id (CASCADE)']
+  student_id uuid [not null, note: 'Mã học viên']
+  course_id uuid [not null, note: 'Mã khóa học']
+  chapter_id uuid [note: 'Mã chương mục chứa bài quiz (Sequential Lock)']
+  quiz_id uuid [not null, note: 'Logic FK -> assessment_db.quizzes']
+  item_order int [not null, default: 0, note: 'Thứ tự toàn cục của bài quiz trong đề cương (sequence_order)']
+  best_score numeric(5,2) [not null, default: 0.00, note: 'Điểm số cao nhất đạt được qua các lượt làm (CHECK >= 0.00)']
+  passed boolean [not null, default: false, note: 'Đã đạt bài thi theo Passing Score (BR-QUIZ-02)']
+  attempt_count int [not null, default: 0, note: 'Số lần nộp bài (0 khi vừa ghi danh, CHECK >= 0)']
+  last_attempt_id uuid [note: 'ID lượt thi gần nhất do Assessment Service phát hành']
+  completed_at timestamptz [note: 'Thời điểm đầu tiên bài thi đạt trạng thái passed = true']
+  created_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm ghi nhận bản ghi lúc ghi danh']
+  updated_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm cập nhật kết quả mới nhất']
+
+  indexes {
+    (enrollment_id, quiz_id) [unique, name: 'idx_quiz_progress_enroll_quiz']
+    (student_id, quiz_id) [name: 'idx_quiz_progress_student_quiz']
+    (enrollment_id, item_order) [name: 'idx_quiz_progress_enroll_order']
+  }
+
+  Note: 'Tiến độ bài thi trắc nghiệm (Materialized Read-Model từ QUIZ_SUBMITTED)'
+}
+
+Ref: quiz_progress.enrollment_id > enrollments.id [delete: cascade]
+
+// ----------------------------------------------------------------------------
+// 4. AUDIT SNAPSHOT HOÀN THÀNH KHÓA HỌC (Analytics Read-Model)
+// ----------------------------------------------------------------------------
+Table course_completions {
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Khóa chính định danh hoàn thành khóa học']
+  enrollment_id uuid [not null, unique, note: 'Khóa ngoại duy nhất tham chiếu enrollments.id (RESTRICT)']
+  student_id uuid [not null, note: 'Mã học viên hoàn thành']
+  course_id uuid [not null, note: 'Mã khóa học hoàn thành']
+  completed_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Mốc thời gian hoàn thành chính thức']
+  total_lessons_completed int [not null, note: 'Số lượng bài học hoàn thành tại thời điểm cấp']
+  total_quizzes_passed int [not null, note: 'Số lượng bài quiz đã vượt qua']
+  created_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm ghi nhận vào hệ thống']
+
+  indexes {
+    (course_id, completed_at) [name: 'idx_course_completions_course']
+  }
+
+  Note: 'Audit Snapshot bất biến & Read Model sự kiện hoàn thành khóa học'
+}
+
+Ref: course_completions.enrollment_id - enrollments.id [delete: restrict]
+
+// ----------------------------------------------------------------------------
+// 5. GIẤY CHỨNG NHẬN TỐT NGHIỆP BẤT BIẾN (BR-PROGRESS-03)
+// ----------------------------------------------------------------------------
+Table certificates {
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Khóa chính nội bộ CSDL']
+  certificate_uuid uuid [not null, unique, default: `gen_random_uuid()`, note: 'Mã công khai tra cứu chứng chỉ bất biến (UK)']
+  enrollment_id uuid [not null, unique, note: 'Khóa ngoại liên kết duy nhất enrollments.id (RESTRICT)']
+  student_id uuid [not null, note: 'Mã học viên được cấp chứng chỉ']
+  course_id uuid [not null, note: 'Mã khóa học cấp chứng chỉ']
+  student_name varchar(255) [not null, note: 'Họ tên học viên tại thời điểm cấp chứng chỉ']
+  course_title varchar(255) [not null, note: 'Tên khóa học tại thời điểm cấp chứng chỉ']
+  issued_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm phát hành chứng chỉ bất biến']
+  pdf_s3_key varchar(255) [note: 'Object Key tĩnh trên MinIO S3 (ví dụ: certificates/550e8400...pdf)']
+  pdf_status varchar(20) [not null, default: 'PENDING', note: 'CHECK: PENDING, PROCESSING, READY, FAILED']
+  status varchar(20) [not null, default: 'ACTIVE', note: 'CHECK: ACTIVE, REVOKED']
+  created_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm lưu bản ghi']
+  updated_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm cập nhật']
+
+  indexes {
+    student_id [name: 'idx_certificates_student']
+    course_id [name: 'idx_certificates_course']
+  }
+
+  Note: 'Giấy chứng nhận hoàn thành khóa học bất biến (BR-PROGRESS-03)'
+}
+
+Ref: certificates.enrollment_id - enrollments.id [delete: restrict]
+
+// ----------------------------------------------------------------------------
+// 6. TRANSACTIONAL OUTBOX (ADR-002)
+// ----------------------------------------------------------------------------
+Table outbox_events {
+  id uuid [pk, default: `gen_random_uuid()`, note: 'Khóa chính UUID định danh sự kiện outbox']
+  aggregate_type varchar(50) [not null, default: 'ENROLLMENT', note: 'Loại aggregate: ENROLLMENT, CERTIFICATE']
+  aggregate_id uuid [not null, note: 'Mã định danh aggregate: enrollment_id, certificate_id']
+  event_type varchar(100) [not null, note: 'ENROLLMENT_CREATED, COURSE_COMPLETED, CERTIFICATE_ISSUED']
+  payload jsonb [not null, note: 'Message Envelope chuẩn 7 trường per ADR-001']
+  status varchar(20) [not null, default: 'PENDING', note: 'CHECK: PENDING, PROCESSING, SENT, FAILED']
+  retry_count int [not null, default: 0, note: 'Số lần thử lại xuất bản RabbitMQ chống Poison Message']
+  last_error text [note: 'Chi tiết lỗi kỹ thuật khi xuất bản RabbitMQ thất bại']
+  created_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Thời điểm ghi bản ghi outbox cùng transaction']
+  processed_at timestamptz [note: 'Thời điểm publish thành công lên RabbitMQ']
+
+  indexes {
+    (status, created_at) [name: 'idx_outbox_events_status_created']
+  }
+
+  Note: 'Transactional Outbox Pattern xuất bản Domain Events (ADR-002)'
+}
+
+// ----------------------------------------------------------------------------
+// 7. IDEMPOTENT CONSUMER (ADR-001)
+// ----------------------------------------------------------------------------
+Table consumed_events {
+  event_id uuid [pk, note: 'Khóa chính Idempotency Key UUID của message']
+  event_type varchar(100) [not null, note: 'Tên sự kiện domain đã tiêu thụ (COURSE_UPDATED, QUIZ_SUBMITTED)']
+  producer varchar(50) [not null, note: 'Service phát hành message (course-service, assessment-service)']
+  consumed_at timestamptz [not null, default: `CURRENT_TIMESTAMP`, note: 'Mốc thời gian hoàn tất xử lý idempotency']
+
+  Note: 'Idempotent Consumer Pattern chống xử lý trùng lặp (ADR-001)'
+}
+
+// Nhóm phân vùng hiển thị màu sắc trên dbdiagram
+TableGroup core_enrollment_and_progress {
+  enrollments
+  lesson_progress
+  quiz_progress
+}
+
+TableGroup completion_and_certification {
+  course_completions
+  certificates
+}
+
+TableGroup async_messaging {
+  outbox_events
+  consumed_events
+}
