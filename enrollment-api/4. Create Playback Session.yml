@@ -1,0 +1,21 @@
+info:
+  name: 4. Create Playback Session
+  type: http
+  seq: 1
+
+http:
+  method: POST
+  url: http://localhost:8083/api/v1/courses/lessons/a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d/playback-session
+  body:
+    type: json
+    data: |-
+      {
+        "deviceId": "web-chrome-mac-01"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

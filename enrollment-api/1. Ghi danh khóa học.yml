@@ -1,0 +1,15 @@
+info:
+  name: 1. Ghi danh khóa học
+  type: http
+  seq: 1
+
+http:
+  method: POST
+  url: http://localhost:8083/api/v1/courses/3fa85f64-5717-4562-b3fc-2c963f66afa6/enroll
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
