@@ -18,6 +18,8 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
+import com.lms.common.exception.BaseLmsException;
+
 import jakarta.servlet.http.HttpServletRequest;
 
 /**
@@ -74,6 +76,20 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         problem.setProperty("invalidParams", invalidParams);
 
         return createResponseEntity(problem, headers, status, request);
+    }
+
+    /**
+     * 2b. Xử lý các ngoại lệ dùng chung từ lms-common (401 Unauthorized, 403 Forbidden...).
+     */
+    @ExceptionHandler(BaseLmsException.class)
+    public ProblemDetail handleBaseLmsException(BaseLmsException ex, HttpServletRequest request) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(ex.getHttpStatus(), ex.getMessage());
+        problem.setType(URI.create("https://api.lms.com/errors/" + ex.getErrorCode().name().toLowerCase().replace('_', '-')));
+        problem.setTitle(ex.getErrorCode().getDefaultTitle());
+        problem.setInstance(URI.create(request.getRequestURI()));
+        problem.setProperty("code", ex.getErrorCode().name());
+        problem.setProperty("timestamp", Instant.now().toString());
+        return problem;
     }
 
     /**

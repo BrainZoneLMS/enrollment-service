@@ -16,6 +16,9 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.brainzone.enrollment.client.CourseClient;
+import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
+import com.brainzone.enrollment.dto.internal.LessonVideoUrlResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.entity.Certificate;
 import com.brainzone.enrollment.entity.Enrollment;
@@ -65,6 +68,7 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     private final CertificateRepository certificateRepository;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final CourseClient courseClient;
 
     @Override
     @Transactional
@@ -88,22 +92,52 @@ public class EnrollmentServiceImpl implements EnrollmentService {
             return new EnrollmentResult(EnrollmentResponse.fromEntity(updated), false);
         }
 
-        // 2. Tạo bản ghi ghi danh mới toanh (Tiến độ ban đầu 0%)
+        // 2. Lấy cấu trúc khóa học thật từ course-service qua OpenFeign
+        CourseStructureResponse structure = courseClient.getCourseStructure(courseId);
+        boolean isSequential = structure != null && "SEQUENTIAL".equalsIgnoreCase(structure.learningMode());
 
-        // TODO (OpenFeign): Sau này gọi courseClient.getCurriculum(courseId) lấy cờ isSequential thật và đề cương
-        // TODO (Database Batch): Tự động tạo trước danh sách lesson_progress và quiz_progress ban đầu
         // TODO (RabbitMQ Outbox): Ghi outbox_events sự kiện "ENROLLMENT_CREATED"
         Enrollment newEnrollment = Enrollment.builder()
                 .studentId(studentId)
                 .courseId(courseId)
                 .status(EnrollmentStatus.ACTIVE)
                 .progressPercent(BigDecimal.ZERO)
-                // TODO: Khi xong API /internal/courses/{courseId}/structure thì gọi OpenFeign lấy isSequential thật thay cho false
-                .isSequential(false) // Mặc định tự do, sau này có thể đồng bộ từ course-service
+                .isSequential(isSequential)
                 .lastAccessedAt(OffsetDateTime.now())
                 .build();
 
         Enrollment saved = enrollmentRepository.save(newEnrollment);
+
+        // Khởi tạo sẵn lesson_progress từ đề cương thật của course-service
+        if (structure != null && structure.chapters() != null) {
+            List<LessonProgress> initialProgress = new java.util.ArrayList<>();
+            int globalOrder = 1;
+            for (CourseStructureResponse.ChapterStructureResponse chapter : structure.chapters()) {
+                if (chapter.lessons() == null) {
+                    continue;
+                }
+                for (CourseStructureResponse.LessonStructureResponse lesson : chapter.lessons()) {
+                    LessonType mappedType = "VIDEO".equalsIgnoreCase(lesson.lessonType())
+                            ? LessonType.VIDEO
+                            : LessonType.READING;
+                    initialProgress.add(LessonProgress.builder()
+                            .enrollmentId(saved.getId())
+                            .studentId(studentId)
+                            .courseId(courseId)
+                            .chapterId(chapter.chapterId())
+                            .lessonId(lesson.lessonId())
+                            .lessonOrder(globalOrder++)
+                            .lessonType(mappedType)
+                            .status(LessonProgressStatus.NOT_STARTED)
+                            .durationSeconds(lesson.durationSeconds() != null ? lesson.durationSeconds() : 0)
+                            .build());
+                }
+            }
+            if (!initialProgress.isEmpty()) {
+                lessonProgressRepository.saveAll(initialProgress);
+            }
+        }
+
         log.info("New enrollment created successfully! enrollmentId={}", saved.getId());
 
         return new EnrollmentResult(EnrollmentResponse.fromEntity(saved), true); // isNewlyCreated = true
@@ -220,18 +254,17 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         // 2. Chiếm quyền phát độc quyền trên Redis Mutex
         PlaybackSession session = streamMutexService.acquireSession(studentId, lessonId, deviceId);
 
-        // 3. Lấy URL video (Mock tạm URL cục bộ khi chưa nối Feign sang course-service)
-        //  TODO (OpenFeign): Sau này thay bằng courseClient.getStreamingUrl(lessonId, studentId) để lấy Pre-signed URL thật từ MinIO
-        String mockPlaybackUrl = "https://storage.lms.internal/lms-videos-private/lessons/" + lessonId + ".mp4";
+        // 3. Lấy Pre-signed URL video thật từ course-service qua OpenFeign
+        LessonVideoUrlResponse videoData = courseClient.getLessonVideoUrl(lessonId);
 
         // 4. Trả về thông tin phát kèm mốc dừng lần trước (lastPositionSeconds) để tua video
         return PlaybackSessionResponse.builder()
                 .lessonId(lessonId)
                 .sessionId(session.getSessionId())
-                .videoSourceType("MINIO")
-                .playbackUrl(mockPlaybackUrl)
+                .videoSourceType(videoData.videoSourceType())
+                .playbackUrl(videoData.videoUrl())
                 .lastStopPosition(lessonProgress.getLastPositionSeconds())
-                .durationSeconds(lessonProgress.getDurationSeconds())
+                .durationSeconds(videoData.durationSeconds() != null ? videoData.durationSeconds() : lessonProgress.getDurationSeconds())
                 .heartbeatIntervalSeconds(10)
                 .isFreePreview(false)
                 .build();

@@ -18,6 +18,9 @@ import com.brainzone.enrollment.dto.response.HeartbeatResponse;
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
 import com.brainzone.enrollment.dto.request.OfflineProgressSyncRequest;
 import com.brainzone.enrollment.dto.response.OfflineProgressSyncResponse;
+import com.lms.common.context.UserContextHolder;
+import com.lms.common.enums.ErrorCode;
+import com.lms.common.exception.UnauthorizedException;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,27 +31,15 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class EnrollmentController {
     private final EnrollmentService enrollmentService;
-    
-    // UUID giả lập dùng tạm khi bạn test ở Postman mà chưa có Gateway gửi Header xuống
-    private static final UUID DEFAULT_LOCAL_STUDENT_ID = UUID.fromString("11111111-1111-1111-1111-111111111111");
 
     /**
      * Endpoint: POST /api/v1/courses/{courseId}/enroll
     **/
     @PostMapping("/{courseId}/enroll")
     public ResponseEntity<ApiResponse<EnrollmentResponse>> enrollCourse(
-        @PathVariable UUID courseId,
-        @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+        @PathVariable UUID courseId
     ) {
-        // Ưu tiên lấy studentId từ Header do Gateway gửi, nếu null (local dev) thì lấy ID mặc định
-        UUID studentId;
-        if (userIdHeader != null && !userIdHeader.isBlank()) {
-            studentId = UUID.fromString(userIdHeader);
-        } else {
-            studentId = DEFAULT_LOCAL_STUDENT_ID;
-            log.warn("X-User-Id header missing (Local Dev mode) -> Using mock studentId: {}", studentId);
-        }
-
+        UUID studentId = requireCurrentUserId();
         EnrollmentResult result = enrollmentService.enrollCourse(studentId, courseId);
         
         // Chuẩn spec: HTTP 201 nếu tạo mới, HTTP 200 nếu đã ghi danh trước đó (Idempotent)
@@ -59,13 +50,9 @@ public class EnrollmentController {
     
     @GetMapping("/{courseId}/enrollment-status")
     public ResponseEntity<ApiResponse<CourseEnrollmentStatusResponse>> getEnrollmentStatus(
-            @PathVariable UUID courseId,
-            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+            @PathVariable UUID courseId
     ) {
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
-
+        UUID studentId = UserContextHolder.getUserIdAsUuid();
         CourseEnrollmentStatusResponse response = enrollmentService.getEnrollmentStatus(studentId, courseId);
         return ResponseEntity.ok(ApiResponse.ok(response));
     }
@@ -76,12 +63,9 @@ public class EnrollmentController {
      */
     @GetMapping("/{courseId}/progress")
     public ResponseEntity<ApiResponse<CourseProgressResponse>> getCourseProgress(
-            @PathVariable UUID courseId,
-            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+            @PathVariable UUID courseId
     ){
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
+        UUID studentId = requireCurrentUserId();
 
         CourseProgressResponse response = enrollmentService.getCourseProgress(studentId, courseId);
         return ResponseEntity.ok(ApiResponse.ok(response));
@@ -94,12 +78,9 @@ public class EnrollmentController {
     @PostMapping("/lessons/{lessonId}/playback-session")
     public ResponseEntity<ApiResponse<PlaybackSessionResponse>> createPlaybackSession(
             @PathVariable UUID lessonId,
-            @RequestBody @jakarta.validation.Valid com.brainzone.enrollment.dto.request.PlaybackSessionRequest request,
-            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+            @RequestBody @jakarta.validation.Valid com.brainzone.enrollment.dto.request.PlaybackSessionRequest request
     ) {
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
+        UUID studentId = requireCurrentUserId();
 
         PlaybackSessionResponse response = enrollmentService.createPlaybackSession(
                 studentId,
@@ -116,12 +97,9 @@ public class EnrollmentController {
     @PostMapping("/lessons/{lessonId}/heartbeat")
     public ResponseEntity<ApiResponse<HeartbeatResponse>> processHeartbeat(
             @PathVariable UUID lessonId,
-            @RequestBody @jakarta.validation.Valid HeartbeatRequest request,
-            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+            @RequestBody @jakarta.validation.Valid HeartbeatRequest request
     ) {
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
+        UUID studentId = requireCurrentUserId();
 
         HeartbeatResponse response = enrollmentService.processHeartbeat(studentId, lessonId, request);
         return ResponseEntity.ok(ApiResponse.ok(response));
@@ -133,12 +111,9 @@ public class EnrollmentController {
      */
     @PostMapping("/lessons/{lessonId}/complete")
     public ResponseEntity<ApiResponse<LessonCompleteResponse>> completeLesson(
-        @PathVariable UUID lessonId,
-        @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+        @PathVariable UUID lessonId
     ) {
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
+        UUID studentId = requireCurrentUserId();
 
         LessonCompleteResponse response = enrollmentService.completeLesson(studentId, lessonId);
         return ResponseEntity.ok(ApiResponse.ok(response));
@@ -150,14 +125,20 @@ public class EnrollmentController {
      */
     @PostMapping("/progress/sync")
     public ResponseEntity<ApiResponse<OfflineProgressSyncResponse>> syncOfflineProgress(
-            @RequestBody @jakarta.validation.Valid OfflineProgressSyncRequest request,
-            @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+            @RequestBody @jakarta.validation.Valid OfflineProgressSyncRequest request
     ) {
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
+        UUID studentId = requireCurrentUserId();
 
         OfflineProgressSyncResponse response = enrollmentService.syncOfflineProgress(studentId, request);
         return ResponseEntity.ok(ApiResponse.ok(response));
+    }
+
+    private UUID requireCurrentUserId() {
+        UUID userId = UserContextHolder.getUserIdAsUuid();
+        if (userId == null) {
+            throw new UnauthorizedException(ErrorCode.UNAUTHORIZED, "Yêu cầu đăng nhập");
+        }
+
+        return userId;
     }
 }
