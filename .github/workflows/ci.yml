@@ -9,6 +9,9 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
 
     services:
       postgres:
@@ -45,12 +48,14 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: maven
+          server-id: github
 
       - name: Grant execute permission for mvnw
         run: chmod +x mvnw
 
       - name: Run Tests & Verify Flyway Migrations
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DB_HOST: localhost
           DB_PORT: 5432
           DB_USER: postgres
