@@ -9,7 +9,6 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -19,6 +18,9 @@ import com.brainzone.enrollment.dto.response.MyEnrollmentItemResponse;
 import com.brainzone.enrollment.dto.response.PaginationMetadata;
 import com.brainzone.enrollment.enums.EnrollmentStatus;
 import com.brainzone.enrollment.service.EnrollmentService;
+import com.lms.common.context.UserContextHolder;
+import com.lms.common.enums.ErrorCode;
+import com.lms.common.exception.UnauthorizedException;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,8 +30,6 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 @Slf4j
 public class StudentEnrollmentController {
-    private static final UUID DEFAULT_LOCAL_STUDENT_ID = UUID.fromString("11111111-1111-1111-1111-111111111111");
-
     private final EnrollmentService enrollmentService;
 
     /**
@@ -39,12 +39,9 @@ public class StudentEnrollmentController {
     @GetMapping("/enrollments")
     public ResponseEntity<ApiResponse<List<MyEnrollmentItemResponse>>> getMyEnrollments(
         @RequestParam(required = false) EnrollmentStatus status,
-        @PageableDefault(page = 0, size = 20, sort = "updatedAt", direction = Sort.Direction.DESC) Pageable pageable,
-        @RequestHeader(value = "X-User-Id", required = false) String userIdHeader
+        @PageableDefault(page = 0, size = 20, sort = "updatedAt", direction = Sort.Direction.DESC) Pageable pageable
     ) {
-        UUID studentId = (userIdHeader != null && !userIdHeader.isBlank())
-                ? UUID.fromString(userIdHeader)
-                : DEFAULT_LOCAL_STUDENT_ID;
+        UUID studentId = requireCurrentUserId();
 
         Page<MyEnrollmentItemResponse> pageResult = enrollmentService.getMyEnrollments(studentId, status, pageable);
 
@@ -56,5 +53,13 @@ public class StudentEnrollmentController {
                 .last(pageResult.isLast())
                 .build();
         return ResponseEntity.ok(ApiResponse.paged(pageResult.getContent(), pagination));
+    }
+
+    private UUID requireCurrentUserId() {
+        UUID userId = UserContextHolder.getUserIdAsUuid();
+        if (userId == null) {
+            throw new UnauthorizedException(ErrorCode.UNAUTHORIZED, "Yêu cầu đăng nhập");
+        }
+        return userId;
     }
 }

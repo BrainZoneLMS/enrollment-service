@@ -10,19 +10,32 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
+import com.brainzone.enrollment.client.CourseGuardClient;
+import com.brainzone.enrollment.service.HeartbeatProgressBufferService;
+import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
+import com.brainzone.enrollment.dto.internal.LessonVideoUrlResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.entity.Certificate;
+import com.brainzone.enrollment.entity.CourseCompletion;
 import com.brainzone.enrollment.entity.Enrollment;
 import com.brainzone.enrollment.enums.CertificatePdfStatus;
+import com.brainzone.enrollment.enums.CertificateStatus;
 import com.brainzone.enrollment.enums.EnrollmentStatus;
+import com.brainzone.enrollment.event.EnrollmentEventFactory;
 import com.brainzone.enrollment.repository.CertificateRepository;
+import com.brainzone.enrollment.repository.CourseCompletionRepository;
 import com.brainzone.enrollment.repository.EnrollmentRepository;
+import com.brainzone.enrollment.repository.OutboxEventRepository;
+import com.brainzone.enrollment.service.CertificateStorageService;
 import com.brainzone.enrollment.service.EnrollmentService;
 import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
@@ -58,6 +71,10 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 @Slf4j
 public class EnrollmentServiceImpl implements EnrollmentService {
+    private static final int HEARTBEAT_INTERVAL_SECONDS = 10;
+    private static final int MAX_HEARTBEAT_INCREMENT_SECONDS = 25;
+    private static final double VIDEO_COMPLETION_THRESHOLD = 0.9;
+
     private final EnrollmentRepository enrollmentRepository;
     private final LessonProgressRepository lessonProgressRepository;
     private final QuizProgressRepository quizProgressRepository;
@@ -65,48 +82,134 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     private final CertificateRepository certificateRepository;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final CourseGuardClient courseGuardClient;
+    private final TransactionOperations transactionOperations;
+    private final HeartbeatProgressBufferService heartbeatProgressBufferService;
+    private final CourseCompletionRepository courseCompletionRepository;
+    private final OutboxEventRepository outboxEventRepository;
+    private final EnrollmentEventFactory enrollmentEventFactory;
+    private final CertificateStorageService certificateStorageService;
 
     @Override
-    @Transactional
     public EnrollmentResult enrollCourse(UUID studentId, UUID courseId) {
         log.info("Processing enrollment: studentId={}, courseId={}", studentId, courseId);
 
-        // 1. Kiểm tra tính Idempotent: Đã ghi danh chưa?
+        // 1. Kiểm tra tính Idempotent bên ngoài Transaction trước khi gọi mạng sang Course Service
         Optional<Enrollment> existingOpt = enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId);
-
         if (existingOpt.isPresent()) {
-            Enrollment existing = existingOpt.get();
-            if (existing.getStatus() == EnrollmentStatus.ACTIVE) {
-                log.info("Student already has ACTIVE enrollment. Returning existing record.");
-                return new EnrollmentResult(EnrollmentResponse.fromEntity(existing), false); // isNewlyCreated = false
-            }
-
-            // Nếu đã từng CANCELLED -> Kích hoạt lại
-            existing.setStatus(EnrollmentStatus.ACTIVE);
-            existing.setLastAccessedAt(OffsetDateTime.now());
-            Enrollment updated = enrollmentRepository.save(existing);
-            return new EnrollmentResult(EnrollmentResponse.fromEntity(updated), false);
+            return handleExistingEnrollment(existingOpt.get(), studentId, courseId);
         }
 
-        // 2. Tạo bản ghi ghi danh mới toanh (Tiến độ ban đầu 0%)
+        // 2. Lấy cấu trúc khóa học thật từ course-service qua Resilience4j + OpenFeign (NGOÀI @Transactional để không giữ HikariCP connection)
+        CourseStructureResponse structure = courseGuardClient.getCourseStructure(courseId);
+        boolean isSequential = structure != null && "SEQUENTIAL".equalsIgnoreCase(structure.learningMode());
 
-        // TODO (OpenFeign): Sau này gọi courseClient.getCurriculum(courseId) lấy cờ isSequential thật và đề cương
-        // TODO (Database Batch): Tự động tạo trước danh sách lesson_progress và quiz_progress ban đầu
-        // TODO (RabbitMQ Outbox): Ghi outbox_events sự kiện "ENROLLMENT_CREATED"
-        Enrollment newEnrollment = Enrollment.builder()
-                .studentId(studentId)
-                .courseId(courseId)
-                .status(EnrollmentStatus.ACTIVE)
-                .progressPercent(BigDecimal.ZERO)
-                // TODO: Khi xong API /internal/courses/{courseId}/structure thì gọi OpenFeign lấy isSequential thật thay cho false
-                .isSequential(false) // Mặc định tự do, sau này có thể đồng bộ từ course-service
-                .lastAccessedAt(OffsetDateTime.now())
-                .build();
+        // 3. Mở Transaction ngắn để lưu Enrollment và khởi tạo khung tiến độ
+        try {
+            Enrollment saved = transactionOperations.execute(status -> {
+                // Double-check trong transaction để tránh race window
+                Optional<Enrollment> innerExisting = enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId);
+                if (innerExisting.isPresent()) {
+                    return null;
+                }
 
-        Enrollment saved = enrollmentRepository.save(newEnrollment);
-        log.info("New enrollment created successfully! enrollmentId={}", saved.getId());
+                // TODO (RabbitMQ Outbox): Ghi outbox_events sự kiện "ENROLLMENT_CREATED"
+                Enrollment newEnrollment = Enrollment.builder()
+                        .studentId(studentId)
+                        .courseId(courseId)
+                        .status(EnrollmentStatus.ACTIVE)
+                        .progressPercent(BigDecimal.ZERO)
+                        .isSequential(isSequential)
+                        .lastAccessedAt(OffsetDateTime.now())
+                        .build();
 
-        return new EnrollmentResult(EnrollmentResponse.fromEntity(saved), true); // isNewlyCreated = true
+                Enrollment persisted = enrollmentRepository.saveAndFlush(newEnrollment);
+
+                // Khởi tạo sẵn lesson_progress từ đề cương thật của course-service
+                if (structure != null && structure.chapters() != null) {
+                    List<LessonProgress> initialProgress = new java.util.ArrayList<>();
+                    int globalOrder = 1;
+                    for (CourseStructureResponse.ChapterStructureResponse chapter : structure.chapters()) {
+                        if (chapter.lessons() == null) {
+                            continue;
+                        }
+                        for (CourseStructureResponse.LessonStructureResponse lesson : chapter.lessons()) {
+                            LessonType mappedType = "VIDEO".equalsIgnoreCase(lesson.lessonType())
+                                    ? LessonType.VIDEO
+                                    : LessonType.READING;
+                            initialProgress.add(LessonProgress.builder()
+                                    .enrollmentId(persisted.getId())
+                                    .studentId(studentId)
+                                    .courseId(courseId)
+                                    .chapterId(chapter.chapterId())
+                                    .lessonId(lesson.lessonId())
+                                    .lessonOrder(globalOrder++)
+                                    .lessonType(mappedType)
+                                    .status(LessonProgressStatus.NOT_STARTED)
+                                    .durationSeconds(lesson.durationSeconds() != null ? lesson.durationSeconds() : 0)
+                                    .build());
+                        }
+                    }
+                    if (!initialProgress.isEmpty()) {
+                        lessonProgressRepository.saveAll(initialProgress);
+                    }
+                }
+
+                // Ghi Transactional Outbox sự kiện ENROLLMENT_CREATED trong cùng transaction (ADR-002)
+                outboxEventRepository.save(enrollmentEventFactory.createEnrollmentCreatedEvent(persisted));
+
+                return persisted;
+            });
+
+            if (saved == null) {
+                return resolveIdempotentEnrollmentAfterRace(studentId, courseId);
+            }
+
+            log.info("New enrollment created successfully! enrollmentId={}", saved.getId());
+            return new EnrollmentResult(EnrollmentResponse.fromEntity(saved), true); // isNewlyCreated = true
+        } catch (DataIntegrityViolationException | ObjectOptimisticLockingFailureException ex) {
+            log.warn("Concurrent enrollment race detected for studentId={}, courseId={}: {}",
+                    studentId, courseId, ex.getMessage());
+            return resolveIdempotentEnrollmentAfterRace(studentId, courseId);
+        }
+    }
+
+    private EnrollmentResult handleExistingEnrollment(Enrollment existing, UUID studentId, UUID courseId) {
+        if (existing.getStatus() == EnrollmentStatus.ACTIVE) {
+            log.info("Student already has ACTIVE enrollment. Returning existing record.");
+            return new EnrollmentResult(EnrollmentResponse.fromEntity(existing), false);
+        }
+
+        if (existing.getStatus() == EnrollmentStatus.COMPLETED) {
+            // Bất biến miền: Tuyệt đối KHÔNG hạ trạng thái COMPLETED -> ACTIVE khi học viên gọi lại enroll
+            log.info("Student already COMPLETED course. Preserving COMPLETED status without downgrade.");
+            return new EnrollmentResult(EnrollmentResponse.fromEntity(existing), false);
+        }
+
+        // Chỉ kích hoạt lại nếu trạng thái trước đó là CANCELLED
+        try {
+            Enrollment reactivated = transactionOperations.execute(status -> {
+                Enrollment current = enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId)
+                        .orElse(existing);
+                if (current.getStatus() == EnrollmentStatus.CANCELLED) {
+                    current.setStatus(EnrollmentStatus.ACTIVE);
+                    current.setLastAccessedAt(OffsetDateTime.now());
+                    return enrollmentRepository.saveAndFlush(current);
+                }
+                return current;
+            });
+            return new EnrollmentResult(EnrollmentResponse.fromEntity(reactivated), false);
+        } catch (DataIntegrityViolationException | ObjectOptimisticLockingFailureException ex) {
+            log.warn("Concurrent reactivation race detected for studentId={}, courseId={}: {}",
+                    studentId, courseId, ex.getMessage());
+            return resolveIdempotentEnrollmentAfterRace(studentId, courseId);
+        }
+    }
+
+    private EnrollmentResult resolveIdempotentEnrollmentAfterRace(UUID studentId, UUID courseId) {
+        return enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId)
+                .map(existing -> new EnrollmentResult(EnrollmentResponse.fromEntity(existing), false))
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.ALREADY_ENROLLED));
     }
 
     @Override
@@ -207,7 +310,6 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     }
 
     @Override
-    @Transactional
     public PlaybackSessionResponse createPlaybackSession(UUID studentId, UUID lessonId, String deviceId) {
         log.info("Creating playback session: studentId={}, lessonId={}, deviceId={}", studentId, lessonId, deviceId);
 
@@ -217,22 +319,24 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         LessonProgress lessonProgress = lessonProgressRepository.findByStudentIdAndLessonId(studentId, lessonId)
                 .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
 
-        // 2. Chiếm quyền phát độc quyền trên Redis Mutex
+        // 2. Thẩm định Sequential Lock (trả 403 LESSON_LOCKED nếu bài học/quiz trước chưa hoàn thành)
+        assertLessonUnlocked(lessonProgress);
+
+        // 3. Chiếm quyền phát độc quyền trên Redis Mutex
         PlaybackSession session = streamMutexService.acquireSession(studentId, lessonId, deviceId);
 
-        // 3. Lấy URL video (Mock tạm URL cục bộ khi chưa nối Feign sang course-service)
-        //  TODO (OpenFeign): Sau này thay bằng courseClient.getStreamingUrl(lessonId, studentId) để lấy Pre-signed URL thật từ MinIO
-        String mockPlaybackUrl = "https://storage.lms.internal/lms-videos-private/lessons/" + lessonId + ".mp4";
+        // 4. Lấy Pre-signed URL video thật từ course-service qua Resilience4j + OpenFeign (NGOÀI transaction)
+        LessonVideoUrlResponse videoData = courseGuardClient.getLessonVideoUrl(lessonId);
 
-        // 4. Trả về thông tin phát kèm mốc dừng lần trước (lastPositionSeconds) để tua video
+        // 5. Trả về thông tin phát kèm mốc dừng lần trước (lastPositionSeconds) để tua video
         return PlaybackSessionResponse.builder()
                 .lessonId(lessonId)
                 .sessionId(session.getSessionId())
-                .videoSourceType("MINIO")
-                .playbackUrl(mockPlaybackUrl)
+                .videoSourceType(videoData.videoSourceType())
+                .playbackUrl(videoData.videoUrl())
                 .lastStopPosition(lessonProgress.getLastPositionSeconds())
-                .durationSeconds(lessonProgress.getDurationSeconds())
-                .heartbeatIntervalSeconds(10)
+                .durationSeconds(videoData.durationSeconds() != null ? videoData.durationSeconds() : lessonProgress.getDurationSeconds())
+                .heartbeatIntervalSeconds(HEARTBEAT_INTERVAL_SECONDS)
                 .isFreePreview(false)
                 .build();
     }
@@ -247,65 +351,182 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         // Nếu sessionId/deviceId không khớp, StreamMutexService sẽ tự động quăng 409 STREAM_TAKEN_OVER!
         streamMutexService.processHeartbeat(studentId, lessonId, request.getDeviceId(), request.getSessionId());
 
-        // 2. Lấy bản ghi tiến độ bài học của học viên
+        // 2. Lấy bản ghi tiến độ bài học của học viên & thẩm định Sequential Lock
         LessonProgress lessonProgress = lessonProgressRepository.findByStudentIdAndLessonId(studentId, lessonId)
-            .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
-        
-        // 3. Cập nhật vị trí xem hiện tại & tích lũy thời lượng xem thực tế (chống tua lùi)
-        lessonProgress.setLastPositionSeconds(request.getCurrentPositionSeconds());
-        lessonProgress.setDurationSeconds(request.getDurationSeconds());
-        int updatedWatchedSeconds = Math.max(lessonProgress.getWatchedSeconds(), request.getCurrentPositionSeconds());
-        lessonProgress.setWatchedSeconds(updatedWatchedSeconds);
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+        assertLessonUnlocked(lessonProgress);
 
-        // 4. Kiểm tra ngưỡng hoàn thành 90% video
-        boolean isNewlyCompleted = false;
-        if (lessonProgress.getStatus() != LessonProgressStatus.COMPLETED) {
-            double thresholdSeconds = request.getDurationSeconds() * 0.9;
-            if (updatedWatchedSeconds >= thresholdSeconds) {
-                lessonProgress.setStatus(LessonProgressStatus.COMPLETED);
-                lessonProgress.setCompletedAt(OffsetDateTime.now());
-                isNewlyCompleted = true;
-                log.info("Lesson COMPLETED by 90% threshold! studentId={}, lessonId={}", studentId, lessonId);
-            } else {
-                lessonProgress.setStatus(LessonProgressStatus.IN_PROGRESS);
-            }
+        // 3. Anti-cheat: Ưu tiên thời lượng chuẩn từ server, kết hợp Redis buffer mới nhất để chặn tua nhảy vượt ngưỡng
+        Optional<HeartbeatProgressBufferService.BufferedProgress> bufferedOpt =
+                heartbeatProgressBufferService.readBuffer(studentId, lessonId);
+
+        int serverDuration = lessonProgress.getDurationSeconds() != null ? lessonProgress.getDurationSeconds() : 0;
+        int requestDuration = request.getDurationSeconds() != null ? request.getDurationSeconds() : 0;
+        int effectiveDuration = serverDuration > 0 ? serverDuration : requestDuration;
+
+        int rawPosition = request.getCurrentPositionSeconds() != null ? request.getCurrentPositionSeconds() : 0;
+        int clampedPosition = effectiveDuration > 0
+                ? Math.min(Math.max(rawPosition, 0), effectiveDuration)
+                : Math.max(rawPosition, 0);
+
+        int dbPos = lessonProgress.getLastPositionSeconds() != null ? lessonProgress.getLastPositionSeconds() : 0;
+        int dbWatched = lessonProgress.getWatchedSeconds() != null ? lessonProgress.getWatchedSeconds() : 0;
+        int previousPosition = bufferedOpt.map(HeartbeatProgressBufferService.BufferedProgress::currentPosition).orElse(dbPos);
+        int previousWatched = Math.max(dbWatched, bufferedOpt.map(HeartbeatProgressBufferService.BufferedProgress::watchedSeconds).orElse(0));
+        int delta = clampedPosition - previousPosition;
+
+        int validIncrement = 0;
+        if (delta > 0 && delta <= MAX_HEARTBEAT_INCREMENT_SECONDS) {
+            validIncrement = delta;
+        } else if (delta > MAX_HEARTBEAT_INCREMENT_SECONDS) {
+            log.warn("Heartbeat anti-cheat ignored seek jump: studentId={}, lessonId={}, prevPos={}, newPos={}, delta={}s (max={}s)",
+                    studentId, lessonId, previousPosition, clampedPosition, delta, MAX_HEARTBEAT_INCREMENT_SECONDS);
         }
-        lessonProgressRepository.save(lessonProgress);
+
+        int candidateWatchedSeconds = previousWatched + validIncrement;
+        if (effectiveDuration > 0) {
+            candidateWatchedSeconds = Math.min(candidateWatchedSeconds, effectiveDuration);
+        }
+
+        // 4. Lưu đệm Redis Hash + Debounce 60s; chỉ flush xuống PostgreSQL (GREATEST) khi đủ 60s hoặc đạt ngưỡng 90%
+        boolean wasCompleted = lessonProgress.getStatus() == LessonProgressStatus.COMPLETED;
+        boolean meetsCompletionThreshold = effectiveDuration > 0
+                && candidateWatchedSeconds >= (effectiveDuration * VIDEO_COMPLETION_THRESHOLD);
+        OffsetDateTime now = OffsetDateTime.now();
+
+        boolean shouldFlushToDb = heartbeatProgressBufferService.bufferAndShouldFlushToDb(
+                studentId,
+                lessonId,
+                clampedPosition,
+                candidateWatchedSeconds,
+                effectiveDuration,
+                meetsCompletionThreshold,
+                now.toEpochSecond()
+        );
+
+        if (shouldFlushToDb) {
+            lessonProgressRepository.updateHeartbeatProgressMonotonic(
+                    lessonProgress.getId(),
+                    candidateWatchedSeconds,
+                    clampedPosition,
+                    effectiveDuration,
+                    now
+            );
+        }
 
         // 5. Nếu vừa hoàn thành bài học, tính toán lại % tiến độ tổng thể của khóa học
-        if (isNewlyCompleted) {
+        boolean isCompleted = wasCompleted || meetsCompletionThreshold;
+        if (!wasCompleted && meetsCompletionThreshold) {
+            log.info("Lesson COMPLETED by 90% threshold! studentId={}, lessonId={}, watched={}/{}",
+                    studentId, lessonId, candidateWatchedSeconds, effectiveDuration);
             recalculateCourseProgress(lessonProgress.getEnrollmentId());
         }
 
         return HeartbeatResponse.builder()
                 .acknowledged(true)
-                .nextHeartbeatSeconds(10)
-                .isCompleted(lessonProgress.getStatus() == LessonProgressStatus.COMPLETED)
+                .nextHeartbeatSeconds(HEARTBEAT_INTERVAL_SECONDS)
+                .isCompleted(isCompleted)
                 .build();
     }
 
-    // Hàm phụ tính toán lại % tiến độ khóa học và thẩm định điều kiện hoàn thành 100%
-    private Enrollment recalculateCourseProgress(UUID enrollmentId) {
+    // Kiểm tra khóa tuần tự (Sequential Lock) cho bài học: chặn nếu bài học hoặc bài quiz đứng trước chưa hoàn thành
+    private void assertLessonUnlocked(LessonProgress lessonProgress) {
+        Enrollment enrollment = enrollmentRepository.findById(lessonProgress.getEnrollmentId())
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+
+        if (enrollment.getStatus() == EnrollmentStatus.CANCELLED) {
+            throw new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED);
+        }
+
+        if (!Boolean.TRUE.equals(enrollment.getIsSequential())) {
+            return;
+        }
+
+        boolean hasIncompletePreviousLesson = lessonProgressRepository
+                .existsByEnrollmentIdAndLessonOrderLessThanAndStatusNot(
+                        enrollment.getId(),
+                        lessonProgress.getLessonOrder(),
+                        LessonProgressStatus.COMPLETED
+                );
+        boolean hasUnpassedPreviousQuiz = quizProgressRepository
+                .existsByEnrollmentIdAndItemOrderLessThanAndPassedFalse(
+                        enrollment.getId(),
+                        lessonProgress.getLessonOrder()
+                );
+
+        if (hasIncompletePreviousLesson || hasUnpassedPreviousQuiz) {
+            log.warn("Sequential lock blocked lesson access: studentId={}, lessonId={}, lessonOrder={}",
+                    lessonProgress.getStudentId(), lessonProgress.getLessonId(), lessonProgress.getLessonOrder());
+            throw new EnrollmentException(EnrollmentErrorCode.LESSON_LOCKED);
+        }
+    }
+
+    // Hàm tính toán lại % tiến độ khóa học (gộp cả lesson_progress VÀ quiz_progress) và kích hoạt Phase 1 cấp chứng chỉ khi đạt 100%
+    @Transactional
+    public Enrollment recalculateCourseProgress(UUID enrollmentId) {
         return enrollmentRepository.findById(enrollmentId).map(enrollment -> {
             long totalLessons = lessonProgressRepository.countByEnrollmentId(enrollmentId);
+            long totalQuizzes = quizProgressRepository.countByEnrollmentId(enrollmentId);
+            long totalItems = totalLessons + totalQuizzes;
 
-            if (totalLessons > 0) {
+            if (totalItems > 0) {
                 long completedLessons = lessonProgressRepository.countByEnrollmentIdAndStatus(
-                    enrollmentId, LessonProgressStatus.COMPLETED);
-                BigDecimal percent = BigDecimal.valueOf(completedLessons)
+                        enrollmentId, LessonProgressStatus.COMPLETED);
+                long passedQuizzes = quizProgressRepository.countByEnrollmentIdAndPassedTrue(enrollmentId);
+                long completedItems = completedLessons + passedQuizzes;
+
+                BigDecimal percent = BigDecimal.valueOf(completedItems)
                         .multiply(BigDecimal.valueOf(100))
-                        .divide(BigDecimal.valueOf(totalLessons), 2, RoundingMode.HALF_UP);
+                        .divide(BigDecimal.valueOf(totalItems), 2, RoundingMode.HALF_UP);
                 enrollment.setProgressPercent(percent);
 
-                // Nếu đạt 100%, tự động đánh dấu hoàn thành khóa học
-                if (percent.compareTo(BigDecimal.valueOf(100)) >= 0) {
+                // Chỉ đánh dấu COMPLETED khi hoàn thành 100% cả bài học lẫn bài quiz (BR-PROGRESS-02)
+                boolean allCompleted = completedLessons == totalLessons && passedQuizzes == totalQuizzes;
+                boolean newlyCompleted = allCompleted && enrollment.getStatus() != EnrollmentStatus.COMPLETED;
+                OffsetDateTime completedAt = OffsetDateTime.now();
+                if (newlyCompleted) {
                     enrollment.setStatus(EnrollmentStatus.COMPLETED);
-                    enrollment.setCompletedAt(OffsetDateTime.now());
+                    enrollment.setCompletedAt(completedAt);
                     log.info("Course COMPLETED 100%! enrollmentId={}", enrollmentId);
                 }
 
                 Enrollment saved = enrollmentRepository.save(enrollment);
-                log.info("Updated course progress: enrollmentId={}, percent={}%", enrollmentId, percent);
+
+                // Phase 1 Chứng chỉ bất biến 2 giai đoạn (BR-PROGRESS-03, DES-SRV-04 §6.1):
+                // Tạo audit snapshot course_completions + bản ghi certificates (pdf_status = PENDING, certificate_uuid cố định)
+                // + ghi Outbox COURSE_COMPLETED trong cùng DB transaction
+                if (newlyCompleted) {
+                    if (courseCompletionRepository.findByEnrollmentId(enrollmentId).isEmpty()) {
+                        courseCompletionRepository.save(CourseCompletion.builder()
+                                .enrollmentId(enrollmentId)
+                                .studentId(saved.getStudentId())
+                                .courseId(saved.getCourseId())
+                                .completedAt(completedAt)
+                                .totalLessonsCompleted((int) completedLessons)
+                                .totalQuizzesPassed((int) passedQuizzes)
+                                .build());
+                    }
+
+                    Certificate certificate = certificateRepository.findByEnrollmentId(enrollmentId)
+                            .orElseGet(() -> certificateRepository.save(Certificate.builder()
+                                    .certificateUuid(UUID.randomUUID())
+                                    .enrollmentId(enrollmentId)
+                                    .studentId(saved.getStudentId())
+                                    .courseId(saved.getCourseId())
+                                    .studentName("Student " + (saved.getStudentId() != null ? saved.getStudentId().toString().substring(0, 8) : "unknown"))
+                                    .courseTitle("Course " + (saved.getCourseId() != null ? saved.getCourseId().toString().substring(0, 8) : "unknown"))
+                                    .issuedAt(completedAt)
+                                    .pdfS3Key(null)
+                                    .pdfStatus(CertificatePdfStatus.PENDING)
+                                    .status(CertificateStatus.ACTIVE)
+                                    .build()));
+
+                    outboxEventRepository.save(enrollmentEventFactory.createCourseCompletedEvent(
+                            saved, certificate, completedLessons, passedQuizzes));
+                }
+
+                log.info("Updated course progress: enrollmentId={}, lessons={}/{}, quizzes={}/{}, percent={}%",
+                        enrollmentId, completedLessons, totalLessons, passedQuizzes, totalQuizzes, percent);
                 return saved;
             }
             return enrollment;
@@ -317,9 +538,10 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     public LessonCompleteResponse completeLesson(UUID studentId, UUID lessonId) {
         log.info("Completing lesson: studentId={}, lessonId={}", studentId, lessonId);
 
-        // 1. Lấy bản ghi tiến độ bài học của học viên
+        // 1. Lấy bản ghi tiến độ bài học của học viên & thẩm định Sequential Lock
         LessonProgress lessonProgress = lessonProgressRepository.findByStudentIdAndLessonId(studentId, lessonId)
                 .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.NOT_ENROLLED));
+        assertLessonUnlocked(lessonProgress);
 
         // 2. Đánh dấu hoàn thành
         if (lessonProgress.getStatus() != LessonProgressStatus.COMPLETED) {
@@ -335,6 +557,8 @@ public class EnrollmentServiceImpl implements EnrollmentService {
             }
             lessonProgressRepository.save(lessonProgress);
         }
+        // Xóa bộ đệm Redis sau khi flush hoàn thành tức thì
+        heartbeatProgressBufferService.clearBuffer(studentId, lessonId);
 
         // 3. Tính toán lại % tiến độ của khóa học
         Enrollment enrollment = recalculateCourseProgress(lessonProgress.getEnrollmentId());
@@ -476,10 +700,13 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         Certificate cert = certificateRepository.findByCertificateUuid(certificateUuid)
             .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.CERTIFICATE_NOT_FOUND));
 
-        // 2. Nếu trạng thái PDF đã READY thì tạo link tải
+        // 2. Nếu trạng thái PDF đã READY thì sinh Pre-signed GET URL động từ MinIO (TTL 15 phút, DES-SRV-04 §6.4)
         String downloadUrl = null;
         if (cert.getPdfStatus() == CertificatePdfStatus.READY && cert.getPdfS3Key() != null) {
-            downloadUrl = "/api/v1/certificates/" + cert.getCertificateUuid() + "/download";
+            downloadUrl = certificateStorageService.generatePresignedDownloadUrl(cert.getPdfS3Key());
+            if (downloadUrl == null) {
+                downloadUrl = "/api/v1/certificates/" + cert.getCertificateUuid() + "/download";
+            }
         }
 
         // 3. Trả về thông tin văn bằng

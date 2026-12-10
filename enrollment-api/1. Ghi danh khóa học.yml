@@ -5,11 +5,14 @@ info:
 
 http:
   method: POST
-  url: http://localhost:8083/api/v1/courses/3fa85f64-5717-4562-b3fc-2c963f66afa6/enroll
-  auth: inherit
+  url: http://localhost:8083/api/v1/courses/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/enroll
+  auth:
+    type: bearer
+    token: eyJhbGciOiJIUzUxMiJ9.eyJzdWIiOiIxYzQ3Y2M4Yy02MzA3LTQ3MzktODk0MS1jYTA0OTVmNTE2YjAiLCJ0b2tlblZlcnNpb24iOjAsInJvbGVzIjpbIlJPTEVfU1RVREVOVCJdLCJpc3MiOiJsbXMtYXV0aC1zZXJ2aWNlIiwiZXhwIjoxNzk2MzE5NzUwLCJpYXQiOjE3OTYzMTg4NTAsImp0aSI6IjRkMGQxNjIyLTk0NWYtNGZmOC05Nzk0LWJmNzJjZmNhZTlhZSJ9.FITWEebqGVA-YJrGf8o-qqxb4LRa15nbb6WAp3kryd7ia0zNRlRNDXOvzEDMt47s6vU3N3FsLOVWsPleG0uEvQ
 
 settings:
   encodeUrl: true
   timeout: 0
   followRedirects: true
   maxRedirects: 5
+  forwardAuthorizationHeader: true

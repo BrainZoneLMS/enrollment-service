@@ -7,16 +7,21 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+import com.lms.common.exception.BaseLmsException;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -74,6 +79,43 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         problem.setProperty("invalidParams", invalidParams);
 
         return createResponseEntity(problem, headers, status, request);
+    }
+
+    /**
+     * 2b. Xử lý các ngoại lệ dùng chung từ lms-common (401 Unauthorized, 403 Forbidden...).
+     */
+    @ExceptionHandler(BaseLmsException.class)
+    public ProblemDetail handleBaseLmsException(BaseLmsException ex, HttpServletRequest request) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(ex.getHttpStatus(), ex.getMessage());
+        problem.setType(URI.create("https://api.lms.com/errors/" + ex.getErrorCode().name().toLowerCase().replace('_', '-')));
+        problem.setTitle(ex.getErrorCode().getDefaultTitle());
+        problem.setInstance(URI.create(request.getRequestURI()));
+        problem.setProperty("code", ex.getErrorCode().name());
+        problem.setProperty("timestamp", Instant.now().toString());
+        return problem;
+    }
+
+    /**
+     * 2c. Xử lý xung đột đồng thời (Optimistic Locking / Unique Constraint Race Condition) -> 409 Conflict chuẩn RFC 7807.
+     */
+    @ExceptionHandler({
+            ObjectOptimisticLockingFailureException.class,
+            OptimisticLockingFailureException.class,
+            DataIntegrityViolationException.class
+    })
+    public ProblemDetail handleConcurrencyConflictException(Exception ex, HttpServletRequest request) {
+        log.warn("Concurrency or data integrity conflict [URI: {}]: {}", request.getRequestURI(), ex.getMessage());
+
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.CONFLICT,
+                "Yêu cầu bị xung đột dữ liệu do thao tác đồng thời. Vui lòng thử lại."
+        );
+        problem.setType(URI.create("https://api.lms.com/errors/concurrent-conflict"));
+        problem.setTitle("Conflict");
+        problem.setInstance(URI.create(request.getRequestURI()));
+        problem.setProperty("code", "CONCURRENT_CONFLICT");
+        problem.setProperty("timestamp", Instant.now().toString());
+        return problem;
     }
 
     /**
