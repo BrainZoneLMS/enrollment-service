@@ -26,7 +26,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 @RestController
-@RequestMapping("/api/v1/courses")
+@RequestMapping("/api/v1")
 @RequiredArgsConstructor
 @Slf4j
 public class EnrollmentController {
@@ -35,7 +35,7 @@ public class EnrollmentController {
     /**
      * Endpoint: POST /api/v1/courses/{courseId}/enroll
     **/
-    @PostMapping("/{courseId}/enroll")
+    @PostMapping("/courses/{courseId}/enroll")
     public ResponseEntity<ApiResponse<EnrollmentResponse>> enrollCourse(
         @PathVariable UUID courseId
     ) {
@@ -48,7 +48,7 @@ public class EnrollmentController {
         return ResponseEntity.status(status).body(ApiResponse.ok(result.data()));
     }
     
-    @GetMapping("/{courseId}/enrollment-status")
+    @GetMapping("/courses/{courseId}/enrollment-status")
     public ResponseEntity<ApiResponse<CourseEnrollmentStatusResponse>> getEnrollmentStatus(
             @PathVariable UUID courseId
     ) {
@@ -61,7 +61,7 @@ public class EnrollmentController {
      * Endpoint: GET /api/v1/courses/{courseId}/progress
      * Lấy toàn bộ cây tiến độ bài học & quiz kèm trạng thái mở khóa tuần tự
      */
-    @GetMapping("/{courseId}/progress")
+    @GetMapping("/courses/{courseId}/progress")
     public ResponseEntity<ApiResponse<CourseProgressResponse>> getCourseProgress(
             @PathVariable UUID courseId
     ){
@@ -106,7 +106,7 @@ public class EnrollmentController {
     }
 
     /**
-     * Endpoint: POST /api/v1/courses/lessons/{lessonId}/complete
+     * Endpoint: POST /api/v1/lessons/{lessonId}/complete
      * Đánh dấu hoàn thành bài học (Reading hoặc Video) & mở khóa bài tiếp theo
      */
     @PostMapping("/lessons/{lessonId}/complete")
@@ -120,7 +120,7 @@ public class EnrollmentController {
     }
 
     /**
-     * Endpoint: POST /api/v1/courses/progress/sync
+     * Endpoint: POST /api/v1/progress/sync
      * Đồng bộ tiến độ ngoại tuyến hàng loạt khi có mạng trở lại (Tối đa 50 bài/lần)
      */
     @PostMapping("/progress/sync")

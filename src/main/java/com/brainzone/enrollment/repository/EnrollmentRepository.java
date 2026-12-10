@@ -1,6 +1,7 @@
 package com.brainzone.enrollment.repository;
 
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -40,4 +41,7 @@ public interface EnrollmentRepository extends JpaRepository<Enrollment, UUID> {
     
     // Đếm tổng số lượt hoàn thành toàn sàn (status = COMPLETED)
     long countByStatus(EnrollmentStatus status);
+
+    // Lấy danh sách học viên theo trạng thái trong khóa học (dùng cho đồng bộ COURSE_UPDATED chỉ với ACTIVE)
+    List<Enrollment> findByCourseIdAndStatus(UUID courseId, EnrollmentStatus status);
 }

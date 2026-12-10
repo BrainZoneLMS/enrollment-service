@@ -7,6 +7,7 @@ import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -17,20 +18,56 @@ import com.brainzone.enrollment.exception.EnrollmentErrorCode;
 import com.brainzone.enrollment.exception.EnrollmentException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import lombok.RequiredArgsConstructor;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 
 /**
- * Service quản trị phiên phát video độc quyền
+ * Service quản trị phiên phát video độc quyền (TTL 30s, DES-SRV-04 §7.2).
+ * Bọc Resilience4j CircuitBreaker (`redisMutexCircuitBreaker`) với chính sách Fail-Open
+ * và tăng Micrometer counter `lms_redis_mutex_fallback_total` khi Redis gián đoạn.
  */
 @Service
-@RequiredArgsConstructor
 public class StreamMutexService {
+
+    public static final String REDIS_MUTEX_CIRCUIT_BREAKER = "redisMutexCircuitBreaker";
+    public static final String FALLBACK_METRIC_NAME = "lms_redis_mutex_fallback_total";
 
     private static final Logger log = LoggerFactory.getLogger(StreamMutexService.class);
     private static final Duration SESSION_TTL = Duration.ofSeconds(30);
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final Counter fallbackCounter;
+
+    public StreamMutexService(
+            StringRedisTemplate redisTemplate,
+            ObjectMapper objectMapper,
+            ObjectProvider<MeterRegistry> meterRegistryProvider
+    ) {
+        this.redisTemplate = redisTemplate;
+        this.objectMapper = objectMapper;
+        MeterRegistry registry = meterRegistryProvider != null ? meterRegistryProvider.getIfAvailable() : null;
+        this.fallbackCounter = registry != null
+                ? Counter.builder(FALLBACK_METRIC_NAME)
+                        .description("Total number of Fail-Open fallbacks triggered by Redis Stream Mutex")
+                        .register(registry)
+                : null;
+    }
+
+    public StreamMutexService(
+            StringRedisTemplate redisTemplate,
+            ObjectMapper objectMapper,
+            MeterRegistry meterRegistry
+    ) {
+        this.redisTemplate = redisTemplate;
+        this.objectMapper = objectMapper;
+        this.fallbackCounter = meterRegistry != null
+                ? Counter.builder(FALLBACK_METRIC_NAME)
+                        .description("Total number of Fail-Open fallbacks triggered by Redis Stream Mutex")
+                        .register(meterRegistry)
+                : null;
+    }
 
     /**
      * Lua Script Heartbeat toàn diện:
@@ -77,6 +114,7 @@ public class StreamMutexService {
     /**
      * 1. Khởi tạo hoặc Chiếm quyền phiên phát video (POST /playback-session)
      */
+    @CircuitBreaker(name = REDIS_MUTEX_CIRCUIT_BREAKER, fallbackMethod = "acquireSessionFallback")
     public PlaybackSession acquireSession(UUID studentId, UUID lessonId, String deviceId) {
         Instant now = Instant.now();
         PlaybackSession session = PlaybackSession.builder()
@@ -88,110 +126,138 @@ public class StreamMutexService {
                 .lastHeartbeatAt(now)
                 .build();
 
-        try {
-            String key = buildSessionKey(studentId);
-            String jsonPayload = objectMapper.writeValueAsString(session);
+        String key = buildSessionKey(studentId);
+        String jsonPayload = serializeSession(session);
 
-            redisTemplate.opsForValue().set(key, jsonPayload, SESSION_TTL);
-            log.info("Acquired stream mutex [SessionId: {}] for student: {}, device: {}",
-                    session.getSessionId(), studentId, deviceId);
-        } catch (Exception ex) {
-            log.warn("Redis unavailable during acquireSession. Fail-Open activated for student: {}", studentId, ex);
-        }
+        redisTemplate.opsForValue().set(key, jsonPayload, SESSION_TTL);
+        log.info("Acquired stream mutex [SessionId: {}] for student: {}, device: {}",
+                session.getSessionId(), studentId, deviceId);
 
         return session;
+    }
+
+    public PlaybackSession acquireSessionFallback(UUID studentId, UUID lessonId, String deviceId, Throwable ex) {
+        recordFailOpenFallback("acquireSession", studentId, ex);
+        Instant now = Instant.now();
+        return PlaybackSession.builder()
+                .sessionId(UUID.randomUUID())
+                .studentId(studentId)
+                .lessonId(lessonId)
+                .deviceId(deviceId)
+                .startedAt(now)
+                .lastHeartbeatAt(now)
+                .build();
     }
 
     /**
      * 2. Xử lý nhịp tim định kỳ (POST /heartbeat 10s/lần)
      */
+    @CircuitBreaker(name = REDIS_MUTEX_CIRCUIT_BREAKER, fallbackMethod = "processHeartbeatFallback")
     public void processHeartbeat(UUID studentId, UUID lessonId, String deviceId, UUID sessionId) {
         if (sessionId == null || deviceId == null) {
             throw new EnrollmentException(EnrollmentErrorCode.STREAM_TAKEN_OVER, "Thông tin sessionId hoặc deviceId không hợp lệ.");
         }
 
-        try {
-            String key = buildSessionKey(studentId);
-            Instant now = Instant.now();
-            String nowIso = now.toString();
+        String key = buildSessionKey(studentId);
+        Instant now = Instant.now();
+        String nowIso = now.toString();
 
-            // Tạo sẵn payload nhất quán timestamp để khôi phục phiên nếu key hết hạn
-            PlaybackSession newSession = PlaybackSession.builder()
-                    .sessionId(sessionId)
-                    .studentId(studentId)
-                    .lessonId(lessonId)
-                    .deviceId(deviceId)
-                    .startedAt(now)
-                    .lastHeartbeatAt(now)
-                    .build();
-            String newSessionJson = objectMapper.writeValueAsString(newSession);
+        // Tạo sẵn payload nhất quán timestamp để khôi phục phiên nếu key hết hạn
+        PlaybackSession newSession = PlaybackSession.builder()
+                .sessionId(sessionId)
+                .studentId(studentId)
+                .lessonId(lessonId)
+                .deviceId(deviceId)
+                .startedAt(now)
+                .lastHeartbeatAt(now)
+                .build();
+        String newSessionJson = serializeSession(newSession);
 
-            Long result = redisTemplate.execute(
-                    heartbeatScript,
-                    Collections.singletonList(key),
-                    newSessionJson,                              // ARGV[1]
-                    sessionId.toString(),                        // ARGV[2]
-                    deviceId,                                    // ARGV[3]
-                    String.valueOf(SESSION_TTL.toSeconds()),      // ARGV[4]
-                    nowIso                                       // ARGV[5]
-            );
+        Long result = redisTemplate.execute(
+                heartbeatScript,
+                Collections.singletonList(key),
+                newSessionJson,                              // ARGV[1]
+                sessionId.toString(),                        // ARGV[2]
+                deviceId,                                    // ARGV[3]
+                String.valueOf(SESSION_TTL.toSeconds()),      // ARGV[4]
+                nowIso                                       // ARGV[5]
+        );
 
-            // Xử lý an toàn nếu Redis trả về null (tránh rủi ro không xác định)
-            if (result == null) {
-                log.warn("Indeterminate result from Redis heartbeat for student: {}. Fail-Open active.", studentId);
-                return;
-            }
-
-            // 1: Gia hạn thành công
-            if (result == 1L) {
-                return;
-            }
-
-            // 2: Tự động khôi phục session nguyên tử thành công
-            if (result == 2L) {
-                log.info("Self-healed missing stream session atomically for student: {}, session: {}", studentId, sessionId);
-                return;
-            }
-
-            // -1: Bị chiếm quyền trên thiết bị hoặc tab khác -> Ném HTTP 409
-            if (result == -1L) {
-                log.warn("Stream taken over for student: {}. Session: {}, Device: {}", studentId, sessionId, deviceId);
-                throw new EnrollmentException(EnrollmentErrorCode.STREAM_TAKEN_OVER);
-            }
-
-            // Truong hop ma ket qua ngoai du kien
-            log.warn("Unexpected heartbeat result from Redis: {} for student: {}", result, studentId);
-        } catch (EnrollmentException ex) {
-            throw ex;
-        } catch (Exception ex) {
-            log.warn("Redis connection error during heartbeat for student: {}. Fail-Open active.", studentId, ex);
+        // Xử lý an toàn nếu Redis trả về null (tránh rủi ro không xác định)
+        if (result == null) {
+            recordFailOpenFallback("processHeartbeat(null)", studentId, null);
+            return;
         }
+
+        // 1: Gia hạn thành công
+        if (result == 1L) {
+            return;
+        }
+
+        // 2: Tự động khôi phục session nguyên tử thành công
+        if (result == 2L) {
+            log.info("Self-healed missing stream session atomically for student: {}, session: {}", studentId, sessionId);
+            return;
+        }
+
+        // -1: Bị chiếm quyền trên thiết bị hoặc tab khác -> Ném HTTP 409
+        if (result == -1L) {
+            log.warn("Stream taken over for student: {}. Session: {}, Device: {}", studentId, sessionId, deviceId);
+            throw new EnrollmentException(EnrollmentErrorCode.STREAM_TAKEN_OVER);
+        }
+
+        // Trường hợp mã kết quả ngoài dự kiến
+        log.warn("Unexpected heartbeat result from Redis: {} for student: {}", result, studentId);
+    }
+
+    public void processHeartbeatFallback(UUID studentId, UUID lessonId, String deviceId, UUID sessionId, Throwable ex) {
+        if (ex instanceof EnrollmentException ee) {
+            throw ee;
+        }
+        recordFailOpenFallback("processHeartbeat", studentId, ex);
     }
 
     /**
      * 3. Giải phóng phiên phát an toàn (Atomic Compare-And-Delete qua Lua Script)
      */
+    @CircuitBreaker(name = REDIS_MUTEX_CIRCUIT_BREAKER, fallbackMethod = "releaseSessionFallback")
     public void releaseSession(UUID studentId, UUID sessionId, String deviceId) {
         if (sessionId == null || deviceId == null) {
             return;
         }
 
-        try {
-            String key = buildSessionKey(studentId);
-            Long result = redisTemplate.execute(
-                    releaseScript,
-                    Collections.singletonList(key),
-                    sessionId.toString(),
-                    deviceId
-            );
+        String key = buildSessionKey(studentId);
+        Long result = redisTemplate.execute(
+                releaseScript,
+                Collections.singletonList(key),
+                sessionId.toString(),
+                deviceId
+        );
 
-            if (Long.valueOf(1L).equals(result)) {
-                log.info("Successfully released stream mutex for student: {}, sessionId: {}", studentId, sessionId);
-            } else {
-                log.debug("No active matching session to release for student: {}, sessionId: {}", studentId, sessionId);
-            }
-        } catch (Exception ex) {
-            log.warn("Redis error during releaseSession for student: {}", studentId, ex);
+        if (Long.valueOf(1L).equals(result)) {
+            log.info("Successfully released stream mutex for student: {}, sessionId: {}", studentId, sessionId);
+        } else {
+            log.debug("No active matching session to release for student: {}, sessionId: {}", studentId, sessionId);
         }
+    }
+
+    public void releaseSessionFallback(UUID studentId, UUID sessionId, String deviceId, Throwable ex) {
+        recordFailOpenFallback("releaseSession", studentId, ex);
+    }
+
+    private String serializeSession(PlaybackSession session) {
+        try {
+            return objectMapper.writeValueAsString(session);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to serialize PlaybackSession", e);
+        }
+    }
+
+    private void recordFailOpenFallback(String operation, UUID studentId, Throwable ex) {
+        if (fallbackCounter != null) {
+            fallbackCounter.increment();
+        }
+        log.warn("Redis Mutex Unavailable during {} for student: {}. Falling back to Fail-Open mode: {}",
+                operation, studentId, ex != null ? ex.getMessage() : "indeterminate");
     }
 }
