@@ -1,5 +1,7 @@
 package com.brainzone.enrollment.repository;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -15,4 +17,7 @@ public interface CertificateRepository extends JpaRepository<Certificate, UUID> 
 
     // Tra cứu xem khóa học này học viên đã có chứng chỉ chưa
     Optional<Certificate> findByEnrollmentId(UUID enrollmentId);
+
+    // Tra cứu batch chứng chỉ theo danh sách enrollmentId (tránh N+1 khi liệt kê khóa học của học viên)
+    List<Certificate> findByEnrollmentIdIn(Collection<UUID> enrollmentIds);
 }

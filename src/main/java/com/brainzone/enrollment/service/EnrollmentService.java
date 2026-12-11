@@ -43,6 +43,8 @@ public interface EnrollmentService {
 
     CertificateResponse getCertificate(UUID certificateUuid);
 
+    byte[] downloadCertificatePdf(UUID certificateUuid);
+
     EnrollmentCheckResponse checkEnrollment(UUID studentId, UUID courseId, UUID quizId);
 
     CourseMetricsResponse getCourseMetrics(UUID courseId);

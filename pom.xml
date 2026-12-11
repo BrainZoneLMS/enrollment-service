@@ -17,6 +17,7 @@
         <spring-cloud.version>2023.0.3</spring-cloud.version>
         <lombok.version>1.18.38</lombok.version> <!-- KHÓA CHUẨN LOMBOK CHO JAVA 21 -->
         <minio.version>8.5.12</minio.version>
+        <openhtmltopdf.version>1.0.10</openhtmltopdf.version>
     </properties>
 
     <repositories>
@@ -104,6 +105,18 @@
             <groupId>io.minio</groupId>
             <artifactId>minio</artifactId>
             <version>${minio.version}</version>
+        </dependency>
+
+        <!-- OpenHTMLToPDF + SVG Support: Render Certificate HTML/CSS chuẩn mẫu & Unicode Tiếng Việt -->
+        <dependency>
+            <groupId>com.openhtmltopdf</groupId>
+            <artifactId>openhtmltopdf-pdfbox</artifactId>
+            <version>${openhtmltopdf.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.openhtmltopdf</groupId>
+            <artifactId>openhtmltopdf-svg-support</artifactId>
+            <version>${openhtmltopdf.version}</version>
         </dependency>
 
         <!-- TOÀN BỘ CÔNG CỤ TEST -->
