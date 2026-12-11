@@ -4,12 +4,16 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -19,10 +23,15 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionOperations;
 
+import com.brainzone.enrollment.client.AuthClient;
 import com.brainzone.enrollment.client.CourseGuardClient;
+import com.brainzone.enrollment.service.CertificatePdfGenerator;
 import com.brainzone.enrollment.service.HeartbeatProgressBufferService;
+import com.brainzone.enrollment.dto.internal.AuthUserSummary;
+import com.brainzone.enrollment.dto.internal.CourseMetadataResponse;
 import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
 import com.brainzone.enrollment.dto.internal.LessonVideoUrlResponse;
+import com.brainzone.enrollment.dto.response.ApiResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.entity.Certificate;
 import com.brainzone.enrollment.entity.CourseCompletion;
@@ -89,6 +98,12 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     private final OutboxEventRepository outboxEventRepository;
     private final EnrollmentEventFactory enrollmentEventFactory;
     private final CertificateStorageService certificateStorageService;
+
+    @Autowired(required = false)
+    private AuthClient authClient;
+
+    @Autowired(required = false)
+    private CertificatePdfGenerator certificatePdfGenerator;
 
     @Override
     public EnrollmentResult enrollCourse(UUID studentId, UUID courseId) {
@@ -656,16 +671,49 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     }
 
     @Override
-    @Transactional(readOnly = true)
     public Page<MyEnrollmentItemResponse> getMyEnrollments(UUID studentId, EnrollmentStatus status, Pageable pageable) {
         log.info("Fetching my enrollments: studentId={}, status={}, page={}", studentId, status, pageable.getPageNumber());
-        
+
         // 1. Phân trang lấy các lượt ghi danh (có lọc theo trạng thái nếu có truyền vào)
         Page<Enrollment> enrollmentPage = (status != null)
             ? enrollmentRepository.findByStudentIdAndStatus(studentId, status, pageable)
             : enrollmentRepository.findByStudentId(studentId, pageable);
-        
-        // 2. Chuyển đổi từng Enrollment sang DTO kèm thông tin bài học gần nhất để vẽ nút "Học tiếp"
+
+        List<Enrollment> content = enrollmentPage.getContent();
+        if (content.isEmpty()) {
+            return enrollmentPage.map(e -> MyEnrollmentItemResponse.builder().enrollmentId(e.getId()).build());
+        }
+
+        // 2. Truy vấn batch chứng chỉ từ enrollment_db (tránh N+1)
+        List<UUID> enrollmentIds = content.stream().map(Enrollment::getId).toList();
+        Map<UUID, Certificate> certificateByEnrollmentId = new HashMap<>();
+        List<Certificate> certs = certificateRepository.findByEnrollmentIdIn(enrollmentIds);
+        if (certs != null) {
+            for (Certificate cert : certs) {
+                certificateByEnrollmentId.put(cert.getEnrollmentId(), cert);
+            }
+        }
+
+        // 3. Làm giàu metadata khóa học (tên khóa học, giảng viên, tổng thời lượng) & tên thật bên ngoài DB transaction
+        Map<UUID, CourseMetadataResponse> courseMetaMap = new HashMap<>();
+        Set<UUID> userIdsToFetch = new HashSet<>();
+        for (Enrollment enrollment : content) {
+            UUID cid = enrollment.getCourseId();
+            if (cid != null && !courseMetaMap.containsKey(cid)) {
+                CourseMetadataResponse meta = courseGuardClient.getCourseMetadataOptional(cid);
+                courseMetaMap.put(cid, meta);
+                if (meta != null && meta.instructorId() != null) {
+                    userIdsToFetch.add(meta.instructorId());
+                }
+            }
+            Certificate cert = certificateByEnrollmentId.get(enrollment.getId());
+            if (cert != null && isPlaceholderName(cert.getStudentName(), "Student ") && cert.getStudentId() != null) {
+                userIdsToFetch.add(cert.getStudentId());
+            }
+        }
+        Map<UUID, String> userNamesMap = fetchUserDisplayNames(userIdsToFetch);
+
+        // 4. Chuyển đổi từng Enrollment sang DTO kèm bài học gần nhất & chứng chỉ thật (nếu có)
         return enrollmentPage.map(enrollment -> {
             MyEnrollmentItemResponse.LastLessonInfo lastLesson = lessonProgressRepository
                     .findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(enrollment.getId(), LessonProgressStatus.IN_PROGRESS)
@@ -678,21 +726,51 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                             .build())
                     .orElse(null);
 
+            CourseMetadataResponse meta = courseMetaMap.get(enrollment.getCourseId());
+            Certificate cert = certificateByEnrollmentId.get(enrollment.getId());
+
+            String resolvedCourseTitle = meta != null && meta.title() != null && !meta.title().isBlank()
+                    ? meta.title().trim()
+                    : (cert != null ? cert.getCourseTitle() : null);
+            String resolvedInstructorName = meta != null && meta.instructorId() != null
+                    ? userNamesMap.get(meta.instructorId())
+                    : null;
+
+            MyEnrollmentItemResponse.CertificateInfo certInfo = null;
+            if (cert != null) {
+                String certStudentName = resolveDisplayValue(
+                        cert.getStudentName(), "Student ", userNamesMap.get(cert.getStudentId()));
+                String certCourseTitle = resolveDisplayValue(
+                        cert.getCourseTitle(), "Course ", meta != null ? meta.title() : null);
+                certInfo = MyEnrollmentItemResponse.CertificateInfo.builder()
+                        .certificateUuid(cert.getCertificateUuid())
+                        .studentName(certStudentName)
+                        .courseTitle(certCourseTitle)
+                        .issuedAt(cert.getIssuedAt())
+                        .pdfStatus(cert.getPdfStatus())
+                        .downloadUrl(resolveDownloadUrl(cert))
+                        .build();
+            }
+
             return MyEnrollmentItemResponse.builder()
                     .enrollmentId(enrollment.getId())
                     .courseId(enrollment.getCourseId())
+                    .courseTitle(resolvedCourseTitle)
+                    .instructorName(resolvedInstructorName)
+                    .totalLessons(meta != null ? meta.totalLessons() : null)
+                    .totalDurationSeconds(meta != null ? meta.totalDurationSeconds() : null)
                     .status(enrollment.getStatus())
                     .progressPercent(enrollment.getProgressPercent())
                     .enrolledAt(enrollment.getCreatedAt())
                     .lastAccessedAt(enrollment.getLastAccessedAt())
                     .lastLesson(lastLesson)
-                    .certificate(null)
+                    .certificateUuid(cert != null ? cert.getCertificateUuid() : null)
+                    .certificate(certInfo)
                     .build();
         });
     }
 
-    @Override 
-    @Transactional(readOnly = true)
+    @Override
     public CertificateResponse getCertificate(UUID certificateUuid) {
         log.info("Fetching certificate verification: certificateUuid={}", certificateUuid);
 
@@ -700,26 +778,133 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         Certificate cert = certificateRepository.findByCertificateUuid(certificateUuid)
             .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.CERTIFICATE_NOT_FOUND));
 
-        // 2. Nếu trạng thái PDF đã READY thì sinh Pre-signed GET URL động từ MinIO (TTL 15 phút, DES-SRV-04 §6.4)
-        String downloadUrl = null;
-        if (cert.getPdfStatus() == CertificatePdfStatus.READY && cert.getPdfS3Key() != null) {
-            downloadUrl = certificateStorageService.generatePresignedDownloadUrl(cert.getPdfS3Key());
-            if (downloadUrl == null) {
-                downloadUrl = "/api/v1/certificates/" + cert.getCertificateUuid() + "/download";
-            }
+        // 2. Bổ sung tên học viên / tên khóa học nếu bản ghi cũ còn placeholder (bên ngoài DB transaction)
+        String resolvedStudentName = cert.getStudentName();
+        if (isPlaceholderName(resolvedStudentName, "Student ") && cert.getStudentId() != null) {
+            resolvedStudentName = resolveDisplayValue(
+                    resolvedStudentName, "Student ", fetchSingleUserDisplayName(cert.getStudentId()));
+        }
+        String resolvedCourseTitle = cert.getCourseTitle();
+        if (isPlaceholderName(resolvedCourseTitle, "Course ") && cert.getCourseId() != null) {
+            CourseMetadataResponse meta = courseGuardClient.getCourseMetadataOptional(cert.getCourseId());
+            resolvedCourseTitle = resolveDisplayValue(
+                    resolvedCourseTitle, "Course ", meta != null ? meta.title() : null);
         }
 
-        // 3. Trả về thông tin văn bằng
+        // 3. Nếu trạng thái PDF đã READY thì sinh Pre-signed GET URL động từ MinIO (TTL 15 phút, DES-SRV-04 §6.4)
+        String downloadUrl = resolveDownloadUrl(cert);
+
+        // 4. Trả về thông tin văn bằng
         return CertificateResponse.builder()
                 .certificateUuid(cert.getCertificateUuid())
                 .courseId(cert.getCourseId())
-                .courseTitle(cert.getCourseTitle())
+                .courseTitle(resolvedCourseTitle)
                 .studentId(cert.getStudentId())
-                .studentName(cert.getStudentName())
+                .studentName(resolvedStudentName)
                 .issuedAt(cert.getIssuedAt())
                 .pdfStatus(cert.getPdfStatus())
                 .downloadUrl(downloadUrl)
                 .build();
+    }
+
+    @Override
+    public byte[] downloadCertificatePdf(UUID certificateUuid) {
+        Certificate cert = certificateRepository.findByCertificateUuid(certificateUuid)
+                .orElseThrow(() -> new EnrollmentException(EnrollmentErrorCode.CERTIFICATE_NOT_FOUND));
+
+        if (cert.getPdfStatus() == CertificatePdfStatus.READY && cert.getPdfS3Key() != null) {
+            byte[] storedBytes = certificateStorageService.downloadPdf(cert.getPdfS3Key());
+            if (storedBytes != null && storedBytes.length > 0) {
+                return storedBytes;
+            }
+        }
+
+        String resolvedStudentName = cert.getStudentName();
+        if (isPlaceholderName(resolvedStudentName, "Student ") && cert.getStudentId() != null) {
+            resolvedStudentName = resolveDisplayValue(
+                    resolvedStudentName, "Student ", fetchSingleUserDisplayName(cert.getStudentId()));
+        }
+        String resolvedCourseTitle = cert.getCourseTitle();
+        if (isPlaceholderName(resolvedCourseTitle, "Course ") && cert.getCourseId() != null) {
+            CourseMetadataResponse meta = courseGuardClient.getCourseMetadataOptional(cert.getCourseId());
+            resolvedCourseTitle = resolveDisplayValue(
+                    resolvedCourseTitle, "Course ", meta != null ? meta.title() : null);
+        }
+
+        Certificate renderModel = Certificate.builder()
+                .certificateUuid(cert.getCertificateUuid())
+                .studentId(cert.getStudentId())
+                .courseId(cert.getCourseId())
+                .studentName(resolvedStudentName)
+                .courseTitle(resolvedCourseTitle)
+                .issuedAt(cert.getIssuedAt())
+                .build();
+        CertificatePdfGenerator generator = certificatePdfGenerator != null
+                ? certificatePdfGenerator
+                : new CertificatePdfGenerator();
+        return generator.generatePdf(renderModel);
+    }
+
+    private String resolveDownloadUrl(Certificate cert) {
+        if (cert.getPdfStatus() == CertificatePdfStatus.READY && cert.getPdfS3Key() != null) {
+            String url = certificateStorageService.generatePresignedDownloadUrl(cert.getPdfS3Key());
+            if (url != null) {
+                return url;
+            }
+        }
+        return "/api/v1/certificates/" + cert.getCertificateUuid() + "/download";
+    }
+
+    private Map<UUID, String> fetchUserDisplayNames(Set<UUID> userIds) {
+        Map<UUID, String> names = new HashMap<>();
+        if (authClient == null || userIds == null || userIds.isEmpty()) {
+            return names;
+        }
+        try {
+            ApiResponse<List<AuthUserSummary>> response = authClient.getUsersBatch(Map.of("userIds", userIds));
+            if (response != null && response.getData() != null) {
+                for (AuthUserSummary user : response.getData()) {
+                    if (user != null && user.userId() != null) {
+                        String display = user.resolvedDisplayName();
+                        if (display != null && !display.isBlank()) {
+                            names.put(user.userId(), display);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("Optional auth-service batch user lookup failed: {}", ex.getMessage());
+        }
+        return names;
+    }
+
+    private String fetchSingleUserDisplayName(UUID userId) {
+        if (authClient == null || userId == null) {
+            return null;
+        }
+        try {
+            ApiResponse<AuthUserSummary> response = authClient.getUserById(userId);
+            return response != null && response.getData() != null
+                    ? response.getData().resolvedDisplayName()
+                    : null;
+        } catch (Exception ex) {
+            log.warn("Optional auth-service user lookup failed for userId={}: {}", userId, ex.getMessage());
+            return null;
+        }
+    }
+
+    private String resolveDisplayValue(String currentValue, String placeholderPrefix, String resolvedCandidate) {
+        if (!isPlaceholderName(currentValue, placeholderPrefix)) {
+            return currentValue;
+        }
+        if (resolvedCandidate != null && !resolvedCandidate.isBlank()) {
+            return resolvedCandidate.trim();
+        }
+        return currentValue;
+    }
+
+    private boolean isPlaceholderName(String value, String prefix) {
+        return value == null || value.isBlank() || value.startsWith(prefix);
     }
 
     @Override 

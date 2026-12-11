@@ -4,6 +4,8 @@ server:
 services:
   course:
     url: ${COURSE_SERVICE_URL:http://localhost:8082}
+  auth:
+    url: ${AUTH_SERVICE_URL:http://localhost:8081}
 
 spring:
   application:
