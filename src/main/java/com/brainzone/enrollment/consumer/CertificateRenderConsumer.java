@@ -4,10 +4,16 @@ import java.util.Optional;
 import java.util.UUID;
 
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.brainzone.enrollment.client.AuthClient;
+import com.brainzone.enrollment.client.CourseGuardClient;
 import com.brainzone.enrollment.config.RabbitMqConfig;
+import com.brainzone.enrollment.dto.internal.AuthUserSummary;
+import com.brainzone.enrollment.dto.internal.CourseMetadataResponse;
+import com.brainzone.enrollment.dto.response.ApiResponse;
 import com.brainzone.enrollment.entity.Certificate;
 import com.brainzone.enrollment.enums.CertificatePdfStatus;
 import com.brainzone.enrollment.event.EnrollmentEventFactory;
@@ -39,6 +45,12 @@ public class CertificateRenderConsumer {
     private final CertificatePdfGenerator certificatePdfGenerator;
     private final CertificateStorageService certificateStorageService;
     private final ObjectMapper objectMapper;
+
+    @Autowired(required = false)
+    private CourseGuardClient courseGuardClient;
+
+    @Autowired(required = false)
+    private AuthClient authClient;
 
     @RabbitListener(queues = RabbitMqConfig.CERTIFICATE_RENDER_QUEUE)
     @Transactional
@@ -79,7 +91,9 @@ public class CertificateRenderConsumer {
             return;
         }
 
-        // Phase 2: PENDING -> PROCESSING -> render PDF nhị phân -> upload MinIO S3 -> READY
+        // Phase 2: Enrich tên thật trước khi chốt PDF bất biến (BR-PROGRESS-03) -> PENDING -> PROCESSING -> READY
+        enrichCertificateNames(certificate);
+
         certificate.setPdfStatus(CertificatePdfStatus.PROCESSING);
         String staticS3Key = "certificates/" + certificate.getCertificateUuid() + ".pdf";
 
@@ -103,6 +117,33 @@ public class CertificateRenderConsumer {
 
         log.info("Phase 2 Certificate PDF uploaded & READY! certificateUuid={} pdfS3Key={}",
                 saved.getCertificateUuid(), saved.getPdfS3Key());
+    }
+
+    private void enrichCertificateNames(Certificate certificate) {
+        if (isPlaceholderName(certificate.getStudentName(), "Student ") && authClient != null && certificate.getStudentId() != null) {
+            try {
+                ApiResponse<AuthUserSummary> userRes = authClient.getUserById(certificate.getStudentId());
+                String resolvedName = userRes != null && userRes.getData() != null
+                        ? userRes.getData().resolvedDisplayName()
+                        : null;
+                if (resolvedName != null && !resolvedName.isBlank()) {
+                    certificate.setStudentName(resolvedName);
+                }
+            } catch (Exception ex) {
+                log.warn("Failed to enrich studentName for certificateUuid={}: {}",
+                        certificate.getCertificateUuid(), ex.getMessage());
+            }
+        }
+        if (isPlaceholderName(certificate.getCourseTitle(), "Course ") && courseGuardClient != null && certificate.getCourseId() != null) {
+            CourseMetadataResponse metadata = courseGuardClient.getCourseMetadataOptional(certificate.getCourseId());
+            if (metadata != null && metadata.title() != null && !metadata.title().isBlank()) {
+                certificate.setCourseTitle(metadata.title().trim());
+            }
+        }
+    }
+
+    private boolean isPlaceholderName(String value, String prefix) {
+        return value == null || value.isBlank() || value.startsWith(prefix);
     }
 
     private UUID parseUuid(String raw) {
