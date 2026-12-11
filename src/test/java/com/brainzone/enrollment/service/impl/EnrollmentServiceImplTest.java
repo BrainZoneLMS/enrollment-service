@@ -36,6 +36,7 @@ import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
 import com.brainzone.enrollment.entity.Enrollment;
 import com.brainzone.enrollment.entity.LessonProgress;
 import com.brainzone.enrollment.entity.PlaybackSession;
+import com.brainzone.enrollment.entity.QuizProgress;
 import com.brainzone.enrollment.enums.EnrollmentStatus;
 import com.brainzone.enrollment.enums.LessonProgressStatus;
 import com.brainzone.enrollment.enums.LessonType;
@@ -537,5 +538,82 @@ class EnrollmentServiceImplTest {
 
         assertThat(response.getSessionId()).isEqualTo(sessionId);
         assertThat(response.getLastStopPosition()).isEqualTo(15);
+    }
+
+    @Test
+    @DisplayName("enrollCourse khởi tạo cả quiz_progress với passed=false và itemOrder nối tiếp bài học trong chapter")
+    void enrollCourse_InitializesQuizProgressWithSequentialItemOrder() {
+        UUID studentId = UUID.randomUUID();
+        UUID courseId = UUID.randomUUID();
+        UUID chapter1Id = UUID.randomUUID();
+        UUID chapter2Id = UUID.randomUUID();
+        UUID lesson1Id = UUID.randomUUID();
+        UUID lesson2Id = UUID.randomUUID();
+        UUID quiz1Id = UUID.randomUUID();
+        UUID enrollmentId = UUID.randomUUID();
+
+        stubPassThroughTransaction();
+        when(enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId))
+                .thenReturn(Optional.empty());
+
+        CourseStructureResponse structure = new CourseStructureResponse(
+                courseId,
+                "System Design",
+                "SEQUENTIAL",
+                2,
+                2,
+                600,
+                List.of(
+                        new CourseStructureResponse.ChapterStructureResponse(
+                                chapter1Id,
+                                "Chapter 1",
+                                1,
+                                List.of(new CourseStructureResponse.LessonStructureResponse(
+                                        lesson1Id, "Lesson 1", "VIDEO", 1, 300, false
+                                )),
+                                List.of(new CourseStructureResponse.QuizStructureResponse(
+                                        quiz1Id, "Quiz 1", "PUBLISHED", 15, 5
+                                ))
+                        ),
+                        new CourseStructureResponse.ChapterStructureResponse(
+                                chapter2Id,
+                                "Chapter 2",
+                                2,
+                                List.of(new CourseStructureResponse.LessonStructureResponse(
+                                        lesson2Id, "Lesson 2", "READING", 1, 300, false
+                                )),
+                                List.of()
+                        )
+                )
+        );
+        when(courseClient.getCourseStructure(courseId)).thenReturn(structure);
+        when(enrollmentRepository.saveAndFlush(any(Enrollment.class))).thenAnswer(inv -> {
+            Enrollment e = inv.getArgument(0);
+            e.setId(enrollmentId);
+            return e;
+        });
+
+        service.enrollCourse(studentId, courseId);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<LessonProgress>> lessonCaptor = ArgumentCaptor.forClass(List.class);
+        verify(lessonProgressRepository).saveAll(lessonCaptor.capture());
+        List<LessonProgress> savedLessons = lessonCaptor.getValue();
+        assertThat(savedLessons).hasSize(2);
+        assertThat(savedLessons.get(0).getLessonOrder()).isEqualTo(1);
+        assertThat(savedLessons.get(1).getLessonOrder()).isEqualTo(3);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<QuizProgress>> quizCaptor = ArgumentCaptor.forClass(List.class);
+        verify(quizProgressRepository).saveAll(quizCaptor.capture());
+        List<QuizProgress> savedQuizzes = quizCaptor.getValue();
+        assertThat(savedQuizzes).hasSize(1);
+        QuizProgress qp = savedQuizzes.get(0);
+        assertThat(qp.getEnrollmentId()).isEqualTo(enrollmentId);
+        assertThat(qp.getChapterId()).isEqualTo(chapter1Id);
+        assertThat(qp.getQuizId()).isEqualTo(quiz1Id);
+        assertThat(qp.getItemOrder()).isEqualTo(2);
+        assertThat(qp.getPassed()).isFalse();
+        assertThat(qp.getAttemptCount()).isZero();
     }
 }

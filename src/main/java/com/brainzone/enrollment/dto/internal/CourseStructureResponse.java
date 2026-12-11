@@ -16,8 +16,18 @@ public record CourseStructureResponse(
             UUID chapterId,
             String title,
             Integer sortOrder,
-            List<LessonStructureResponse> lessons
-    ) {}
+            List<LessonStructureResponse> lessons,
+            List<QuizStructureResponse> quizzes
+    ) {
+        public ChapterStructureResponse(
+                UUID chapterId,
+                String title,
+                Integer sortOrder,
+                List<LessonStructureResponse> lessons
+        ) {
+            this(chapterId, title, sortOrder, lessons, List.of());
+        }
+    }
 
     public record LessonStructureResponse(
             UUID lessonId,
@@ -26,5 +36,13 @@ public record CourseStructureResponse(
             Integer sortOrder,
             Integer durationSeconds,
             Boolean isFreePreview
+    ) {}
+
+    public record QuizStructureResponse(
+            UUID quizId,
+            String title,
+            String status,
+            Integer durationMinutes,
+            Integer totalQuestions
     ) {}
 }

@@ -125,33 +125,54 @@ public class EnrollmentServiceImpl implements EnrollmentService {
 
                 Enrollment persisted = enrollmentRepository.saveAndFlush(newEnrollment);
 
-                // Khởi tạo sẵn lesson_progress từ đề cương thật của course-service
+                // Khởi tạo sẵn lesson_progress và quiz_progress từ đề cương thật của course-service
                 if (structure != null && structure.chapters() != null) {
                     List<LessonProgress> initialProgress = new java.util.ArrayList<>();
+                    List<QuizProgress> initialQuizProgress = new java.util.ArrayList<>();
                     int globalOrder = 1;
                     for (CourseStructureResponse.ChapterStructureResponse chapter : structure.chapters()) {
-                        if (chapter.lessons() == null) {
-                            continue;
+                        if (chapter.lessons() != null) {
+                            for (CourseStructureResponse.LessonStructureResponse lesson : chapter.lessons()) {
+                                LessonType mappedType = "VIDEO".equalsIgnoreCase(lesson.lessonType())
+                                        ? LessonType.VIDEO
+                                        : LessonType.READING;
+                                initialProgress.add(LessonProgress.builder()
+                                        .enrollmentId(persisted.getId())
+                                        .studentId(studentId)
+                                        .courseId(courseId)
+                                        .chapterId(chapter.chapterId())
+                                        .lessonId(lesson.lessonId())
+                                        .lessonOrder(globalOrder++)
+                                        .lessonType(mappedType)
+                                        .status(LessonProgressStatus.NOT_STARTED)
+                                        .durationSeconds(lesson.durationSeconds() != null ? lesson.durationSeconds() : 0)
+                                        .build());
+                            }
                         }
-                        for (CourseStructureResponse.LessonStructureResponse lesson : chapter.lessons()) {
-                            LessonType mappedType = "VIDEO".equalsIgnoreCase(lesson.lessonType())
-                                    ? LessonType.VIDEO
-                                    : LessonType.READING;
-                            initialProgress.add(LessonProgress.builder()
-                                    .enrollmentId(persisted.getId())
-                                    .studentId(studentId)
-                                    .courseId(courseId)
-                                    .chapterId(chapter.chapterId())
-                                    .lessonId(lesson.lessonId())
-                                    .lessonOrder(globalOrder++)
-                                    .lessonType(mappedType)
-                                    .status(LessonProgressStatus.NOT_STARTED)
-                                    .durationSeconds(lesson.durationSeconds() != null ? lesson.durationSeconds() : 0)
-                                    .build());
+                        if (chapter.quizzes() != null) {
+                            for (CourseStructureResponse.QuizStructureResponse quiz : chapter.quizzes()) {
+                                if (quiz.quizId() == null) {
+                                    continue;
+                                }
+                                initialQuizProgress.add(QuizProgress.builder()
+                                        .enrollmentId(persisted.getId())
+                                        .studentId(studentId)
+                                        .courseId(courseId)
+                                        .chapterId(chapter.chapterId())
+                                        .quizId(quiz.quizId())
+                                        .itemOrder(globalOrder++)
+                                        .bestScore(BigDecimal.ZERO)
+                                        .passed(false)
+                                        .attemptCount(0)
+                                        .build());
+                            }
                         }
                     }
                     if (!initialProgress.isEmpty()) {
                         lessonProgressRepository.saveAll(initialProgress);
+                    }
+                    if (!initialQuizProgress.isEmpty()) {
+                        quizProgressRepository.saveAll(initialQuizProgress);
                     }
                 }
 
