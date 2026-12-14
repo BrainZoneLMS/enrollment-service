@@ -5,6 +5,7 @@ import java.util.UUID;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 
+import com.brainzone.enrollment.dto.response.AdminEnrollmentMetricsResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.dto.response.CertificateResponse;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
@@ -50,4 +51,6 @@ public interface EnrollmentService {
     CourseMetricsResponse getCourseMetrics(UUID courseId);
 
     PlatformMetricsResponse getPlatformMetrics();
+
+    AdminEnrollmentMetricsResponse getAdminDashboardMetrics(String range);
 }

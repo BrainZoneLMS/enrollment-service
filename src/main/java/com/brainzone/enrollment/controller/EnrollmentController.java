@@ -6,8 +6,11 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import com.brainzone.enrollment.dto.response.AdminEnrollmentMetricsResponse;
 import com.brainzone.enrollment.dto.response.ApiResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
+import com.brainzone.enrollment.exception.EnrollmentErrorCode;
+import com.brainzone.enrollment.exception.EnrollmentException;
 import com.brainzone.enrollment.service.EnrollmentService;
 import com.brainzone.enrollment.service.EnrollmentService.EnrollmentResult;
 import com.brainzone.enrollment.dto.response.CourseEnrollmentStatusResponse;
@@ -31,6 +34,24 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class EnrollmentController {
     private final EnrollmentService enrollmentService;
+
+    /**
+     * Endpoint: GET /api/v1/enrollments/admin/metrics
+     * Thống kê lượt ghi danh, tỷ lệ hoàn thành và chuỗi thời gian thực tế cho Admin Dashboard
+     */
+    @GetMapping("/enrollments/admin/metrics")
+    public ResponseEntity<ApiResponse<AdminEnrollmentMetricsResponse>> getAdminDashboardMetrics(
+            @RequestParam(defaultValue = "7d") String range,
+            @RequestHeader(value = "X-User-Roles", required = false) String rolesHeader
+    ) {
+        boolean isAdmin = UserContextHolder.hasRole("ADMIN")
+                || (rolesHeader != null && (rolesHeader.contains("ROLE_ADMIN") || rolesHeader.contains("ADMIN")));
+        if (!isAdmin) {
+            throw new EnrollmentException(EnrollmentErrorCode.FORBIDDEN_OPERATION, "Yêu cầu quyền ROLE_ADMIN để xem thống kê toàn sàn.");
+        }
+        AdminEnrollmentMetricsResponse response = enrollmentService.getAdminDashboardMetrics(range);
+        return ResponseEntity.ok(ApiResponse.ok(response));
+    }
 
     /**
      * Endpoint: POST /api/v1/courses/{courseId}/enroll

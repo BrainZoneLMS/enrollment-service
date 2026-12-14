@@ -4,8 +4,12 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -31,6 +35,7 @@ import com.brainzone.enrollment.dto.internal.AuthUserSummary;
 import com.brainzone.enrollment.dto.internal.CourseMetadataResponse;
 import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
 import com.brainzone.enrollment.dto.internal.LessonVideoUrlResponse;
+import com.brainzone.enrollment.dto.response.AdminEnrollmentMetricsResponse;
 import com.brainzone.enrollment.dto.response.ApiResponse;
 import com.brainzone.enrollment.dto.response.EnrollmentResponse;
 import com.brainzone.enrollment.entity.Certificate;
@@ -1086,5 +1091,157 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         }
 
         return response;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public AdminEnrollmentMetricsResponse getAdminDashboardMetrics(String range) {
+        String normalizedRange = (range == null || range.isBlank()) ? "7d" : range.trim().toLowerCase();
+        if (!List.of("24h", "7d", "30d", "12m").contains(normalizedRange)) {
+            normalizedRange = "7d";
+        }
+
+        List<Enrollment> allEnrollments = enrollmentRepository.findAll();
+        long totalEnrollments = allEnrollments.size();
+        long totalCompletions = allEnrollments.stream()
+                .filter(e -> e.getStatus() == EnrollmentStatus.COMPLETED)
+                .count();
+
+        BigDecimal completionRate = BigDecimal.ZERO;
+        if (totalEnrollments > 0) {
+            completionRate = BigDecimal.valueOf(totalCompletions)
+                    .multiply(BigDecimal.valueOf(100))
+                    .divide(BigDecimal.valueOf(totalEnrollments), 2, RoundingMode.HALF_UP);
+        }
+
+        ZoneId vnZone = ZoneId.of("Asia/Ho_Chi_Minh");
+        OffsetDateTime now = OffsetDateTime.now(vnZone);
+        OffsetDateTime periodStart = switch (normalizedRange) {
+            case "24h" -> now.minusHours(24);
+            case "30d" -> now.minusDays(30);
+            case "12m" -> now.minusMonths(12);
+            default -> now.minusDays(7);
+        };
+
+        long newInPeriod = 0L;
+        Set<UUID> activeLearnersSet = new HashSet<>();
+        Map<UUID, List<Enrollment>> byCourse = new HashMap<>();
+
+        for (Enrollment e : allEnrollments) {
+            if (e.getCourseId() != null) {
+                byCourse.computeIfAbsent(e.getCourseId(), k -> new ArrayList<>()).add(e);
+            }
+            if (e.getCreatedAt() != null && !e.getCreatedAt().isBefore(periodStart)) {
+                newInPeriod++;
+            }
+            OffsetDateTime activityTime = e.getLastAccessedAt() != null ? e.getLastAccessedAt() : e.getCreatedAt();
+            if (activityTime != null && !activityTime.isBefore(periodStart) && e.getStudentId() != null) {
+                activeLearnersSet.add(e.getStudentId());
+            }
+        }
+
+        List<AdminEnrollmentMetricsResponse.TimeSeriesPoint> timeSeries = buildEnrollmentTimeSeries(allEnrollments, normalizedRange, now, vnZone);
+
+        List<AdminEnrollmentMetricsResponse.CourseStatItem> courseStats = byCourse.entrySet().stream()
+                .map(entry -> {
+                    List<Enrollment> list = entry.getValue();
+                    long total = list.size();
+                    long completed = list.stream().filter(e -> e.getStatus() == EnrollmentStatus.COMPLETED).count();
+                    BigDecimal rate = total > 0
+                            ? BigDecimal.valueOf(completed).multiply(BigDecimal.valueOf(100)).divide(BigDecimal.valueOf(total), 1, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO;
+                    BigDecimal progressSum = list.stream()
+                            .map(e -> e.getProgressPercent() != null ? e.getProgressPercent() : BigDecimal.ZERO)
+                            .reduce(BigDecimal.ZERO, BigDecimal::add);
+                    BigDecimal avgProgress = total > 0
+                            ? progressSum.divide(BigDecimal.valueOf(total), 1, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO;
+                    return AdminEnrollmentMetricsResponse.CourseStatItem.builder()
+                            .courseId(entry.getKey())
+                            .totalEnrollments(total)
+                            .completedCount(completed)
+                            .completionRatePercent(rate)
+                            .avgProgressPercent(avgProgress)
+                            .build();
+                })
+                .toList();
+
+        return AdminEnrollmentMetricsResponse.builder()
+                .range(normalizedRange)
+                .totalEnrollments(totalEnrollments)
+                .totalCompletions(totalCompletions)
+                .platformCompletionRatePercent(completionRate)
+                .newEnrollmentsInPeriod(newInPeriod)
+                .activeLearnersInPeriod(activeLearnersSet.size())
+                .timeSeries(timeSeries)
+                .courseStats(courseStats)
+                .measuredAt(now)
+                .build();
+    }
+
+    private List<AdminEnrollmentMetricsResponse.TimeSeriesPoint> buildEnrollmentTimeSeries(
+            List<Enrollment> allEnrollments,
+            String range,
+            OffsetDateTime now,
+            ZoneId vnZone
+    ) {
+        record Bucket(String label, OffsetDateTime start, OffsetDateTime end) {}
+        List<Bucket> buckets = new ArrayList<>();
+
+        switch (range) {
+            case "24h" -> {
+                DateTimeFormatter fmt = DateTimeFormatter.ofPattern("HH:mm");
+                for (int i = 5; i >= 0; i--) {
+                    OffsetDateTime bStart = now.minusHours((long) (i + 1) * 4);
+                    OffsetDateTime bEnd = now.minusHours((long) i * 4);
+                    buckets.add(new Bucket(bEnd.atZoneSameInstant(vnZone).format(fmt), bStart, bEnd));
+                }
+            }
+            case "30d" -> {
+                for (int i = 3; i >= 0; i--) {
+                    OffsetDateTime bStart = now.minusDays((long) (i + 1) * 7).truncatedTo(java.time.temporal.ChronoUnit.DAYS);
+                    OffsetDateTime bEnd = (i == 0) ? now.plusSeconds(1) : now.minusDays((long) i * 7).truncatedTo(java.time.temporal.ChronoUnit.DAYS);
+                    buckets.add(new Bucket("Tuần " + (4 - i), bStart, bEnd));
+                }
+            }
+            case "12m" -> {
+                DateTimeFormatter fmt = DateTimeFormatter.ofPattern("MM/yy");
+                for (int i = 11; i >= 0; i--) {
+                    OffsetDateTime monthStart = now.minusMonths(i).withDayOfMonth(1).truncatedTo(java.time.temporal.ChronoUnit.DAYS);
+                    OffsetDateTime monthEnd = (i == 0) ? now.plusSeconds(1) : monthStart.plusMonths(1);
+                    buckets.add(new Bucket("T" + monthStart.atZoneSameInstant(vnZone).format(fmt), monthStart, monthEnd));
+                }
+            }
+            default -> {
+                DateTimeFormatter fmt = DateTimeFormatter.ofPattern("dd/MM");
+                for (int i = 6; i >= 0; i--) {
+                    OffsetDateTime dayStart = now.minusDays(i).truncatedTo(java.time.temporal.ChronoUnit.DAYS);
+                    OffsetDateTime dayEnd = (i == 0) ? now.plusSeconds(1) : dayStart.plusDays(1);
+                    buckets.add(new Bucket(dayStart.atZoneSameInstant(vnZone).format(fmt), dayStart, dayEnd));
+                }
+            }
+        }
+
+        List<AdminEnrollmentMetricsResponse.TimeSeriesPoint> points = new ArrayList<>();
+        for (Bucket bucket : buckets) {
+            long enrollCount = 0L;
+            Set<UUID> activeStudents = new HashSet<>();
+            for (Enrollment e : allEnrollments) {
+                OffsetDateTime created = e.getCreatedAt();
+                if (created != null && !created.isBefore(bucket.start()) && created.isBefore(bucket.end())) {
+                    enrollCount++;
+                }
+                OffsetDateTime activity = e.getLastAccessedAt() != null ? e.getLastAccessedAt() : created;
+                if (activity != null && !activity.isBefore(bucket.start()) && activity.isBefore(bucket.end()) && e.getStudentId() != null) {
+                    activeStudents.add(e.getStudentId());
+                }
+            }
+            points.add(AdminEnrollmentMetricsResponse.TimeSeriesPoint.builder()
+                    .label(bucket.label())
+                    .enrollments(enrollCount)
+                    .activeUsers(activeStudents.size())
+                    .build());
+        }
+        return points;
     }
 }
