@@ -27,15 +27,24 @@ import com.brainzone.enrollment.service.CertificateStorageService;
 import com.brainzone.enrollment.service.HeartbeatProgressBufferService;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import com.brainzone.enrollment.dto.internal.CourseMetadataResponse;
 import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
 import com.brainzone.enrollment.dto.internal.LessonVideoUrlResponse;
 import com.brainzone.enrollment.dto.request.HeartbeatRequest;
 import com.brainzone.enrollment.dto.response.HeartbeatResponse;
 import com.brainzone.enrollment.dto.response.LessonCompleteResponse;
+import com.brainzone.enrollment.dto.response.MyEnrollmentItemResponse;
 import com.brainzone.enrollment.dto.response.PlaybackSessionResponse;
+import com.brainzone.enrollment.entity.Certificate;
 import com.brainzone.enrollment.entity.Enrollment;
 import com.brainzone.enrollment.entity.LessonProgress;
 import com.brainzone.enrollment.entity.PlaybackSession;
+import com.brainzone.enrollment.entity.QuizProgress;
+import com.brainzone.enrollment.enums.CertificatePdfStatus;
+import com.brainzone.enrollment.enums.CertificateStatus;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
 import com.brainzone.enrollment.enums.EnrollmentStatus;
 import com.brainzone.enrollment.enums.LessonProgressStatus;
 import com.brainzone.enrollment.enums.LessonType;
@@ -537,5 +546,150 @@ class EnrollmentServiceImplTest {
 
         assertThat(response.getSessionId()).isEqualTo(sessionId);
         assertThat(response.getLastStopPosition()).isEqualTo(15);
+    }
+
+    @Test
+    @DisplayName("enrollCourse khởi tạo cả quiz_progress với passed=false và itemOrder nối tiếp bài học trong chapter")
+    void enrollCourse_InitializesQuizProgressWithSequentialItemOrder() {
+        UUID studentId = UUID.randomUUID();
+        UUID courseId = UUID.randomUUID();
+        UUID chapter1Id = UUID.randomUUID();
+        UUID chapter2Id = UUID.randomUUID();
+        UUID lesson1Id = UUID.randomUUID();
+        UUID lesson2Id = UUID.randomUUID();
+        UUID quiz1Id = UUID.randomUUID();
+        UUID enrollmentId = UUID.randomUUID();
+
+        stubPassThroughTransaction();
+        when(enrollmentRepository.findByStudentIdAndCourseId(studentId, courseId))
+                .thenReturn(Optional.empty());
+
+        CourseStructureResponse structure = new CourseStructureResponse(
+                courseId,
+                "System Design",
+                "SEQUENTIAL",
+                2,
+                2,
+                600,
+                List.of(
+                        new CourseStructureResponse.ChapterStructureResponse(
+                                chapter1Id,
+                                "Chapter 1",
+                                1,
+                                List.of(new CourseStructureResponse.LessonStructureResponse(
+                                        lesson1Id, "Lesson 1", "VIDEO", 1, 300, false
+                                )),
+                                List.of(new CourseStructureResponse.QuizStructureResponse(
+                                        quiz1Id, "Quiz 1", "PUBLISHED", 15, 5
+                                ))
+                        ),
+                        new CourseStructureResponse.ChapterStructureResponse(
+                                chapter2Id,
+                                "Chapter 2",
+                                2,
+                                List.of(new CourseStructureResponse.LessonStructureResponse(
+                                        lesson2Id, "Lesson 2", "READING", 1, 300, false
+                                )),
+                                List.of()
+                        )
+                )
+        );
+        when(courseClient.getCourseStructure(courseId)).thenReturn(structure);
+        when(enrollmentRepository.saveAndFlush(any(Enrollment.class))).thenAnswer(inv -> {
+            Enrollment e = inv.getArgument(0);
+            e.setId(enrollmentId);
+            return e;
+        });
+
+        service.enrollCourse(studentId, courseId);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<LessonProgress>> lessonCaptor = ArgumentCaptor.forClass(List.class);
+        verify(lessonProgressRepository).saveAll(lessonCaptor.capture());
+        List<LessonProgress> savedLessons = lessonCaptor.getValue();
+        assertThat(savedLessons).hasSize(2);
+        assertThat(savedLessons.get(0).getLessonOrder()).isEqualTo(1);
+        assertThat(savedLessons.get(1).getLessonOrder()).isEqualTo(3);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<QuizProgress>> quizCaptor = ArgumentCaptor.forClass(List.class);
+        verify(quizProgressRepository).saveAll(quizCaptor.capture());
+        List<QuizProgress> savedQuizzes = quizCaptor.getValue();
+        assertThat(savedQuizzes).hasSize(1);
+        QuizProgress qp = savedQuizzes.get(0);
+        assertThat(qp.getEnrollmentId()).isEqualTo(enrollmentId);
+        assertThat(qp.getChapterId()).isEqualTo(chapter1Id);
+        assertThat(qp.getQuizId()).isEqualTo(quiz1Id);
+        assertThat(qp.getItemOrder()).isEqualTo(2);
+        assertThat(qp.getPassed()).isFalse();
+        assertThat(qp.getAttemptCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("getMyEnrollments trả kèm certificateUuid, certificate info và courseTitle thật")
+    void getMyEnrollments_IncludesRealCertificateAndCourseTitle() {
+        UUID studentId = UUID.randomUUID();
+        UUID courseId = UUID.randomUUID();
+        UUID enrollmentId = UUID.randomUUID();
+        UUID certUuid = UUID.randomUUID();
+
+        Enrollment completed = Enrollment.builder()
+                .id(enrollmentId)
+                .studentId(studentId)
+                .courseId(courseId)
+                .status(EnrollmentStatus.COMPLETED)
+                .progressPercent(new BigDecimal("100.00"))
+                .build();
+        Page<Enrollment> page = new PageImpl<>(List.of(completed));
+        when(enrollmentRepository.findByStudentId(eq(studentId), any(PageRequest.class))).thenReturn(page);
+
+        Certificate cert = Certificate.builder()
+                .certificateUuid(certUuid)
+                .enrollmentId(enrollmentId)
+                .studentId(studentId)
+                .courseId(courseId)
+                .studentName("Nguyen Van A")
+                .courseTitle("System Design")
+                .issuedAt(OffsetDateTime.now())
+                .pdfStatus(CertificatePdfStatus.READY)
+                .status(CertificateStatus.ACTIVE)
+                .build();
+        when(certificateRepository.findByEnrollmentIdIn(List.of(enrollmentId))).thenReturn(List.of(cert));
+        when(lessonProgressRepository.findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(eq(enrollmentId), any()))
+                .thenReturn(Optional.empty());
+        when(courseClient.getCourseMetadata(courseId))
+                .thenReturn(new CourseMetadataResponse(courseId, UUID.randomUUID(), "System Design Mastery", 12, 7200));
+
+        Page<MyEnrollmentItemResponse> result = service.getMyEnrollments(studentId, null, PageRequest.of(0, 10));
+
+        assertThat(result.getContent()).hasSize(1);
+        MyEnrollmentItemResponse item = result.getContent().get(0);
+        assertThat(item.getCourseTitle()).isEqualTo("System Design Mastery");
+        assertThat(item.getCertificateUuid()).isEqualTo(certUuid);
+        assertThat(item.getCertificate()).isNotNull();
+        assertThat(item.getCertificate().getCertificateUuid()).isEqualTo(certUuid);
+        assertThat(item.getCertificate().getDownloadUrl()).contains(certUuid.toString());
+    }
+
+    @Test
+    @DisplayName("downloadCertificatePdf tạo PDF hợp lệ ngay cả khi MinIO fallback")
+    void downloadCertificatePdf_GeneratesValidPdfBytes() {
+        UUID certUuid = UUID.randomUUID();
+        Certificate cert = Certificate.builder()
+                .certificateUuid(certUuid)
+                .studentId(UUID.randomUUID())
+                .courseId(UUID.randomUUID())
+                .studentName("Tran Van B")
+                .courseTitle("Microservices Architecture")
+                .issuedAt(OffsetDateTime.now())
+                .pdfStatus(CertificatePdfStatus.READY)
+                .pdfS3Key("certificates/" + certUuid + ".pdf")
+                .build();
+        when(certificateRepository.findByCertificateUuid(certUuid)).thenReturn(Optional.of(cert));
+
+        byte[] pdfBytes = service.downloadCertificatePdf(certUuid);
+
+        assertThat(pdfBytes).isNotEmpty();
+        assertThat(new String(pdfBytes, 0, 5, java.nio.charset.StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
     }
 }

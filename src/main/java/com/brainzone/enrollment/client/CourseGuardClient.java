@@ -4,6 +4,7 @@ import java.util.UUID;
 
 import org.springframework.stereotype.Component;
 
+import com.brainzone.enrollment.dto.internal.CourseMetadataResponse;
 import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
 import com.brainzone.enrollment.dto.internal.LessonVideoUrlResponse;
 import com.brainzone.enrollment.exception.EnrollmentErrorCode;
@@ -58,6 +59,21 @@ public class CourseGuardClient {
         }
         logFailure("getLessonVideoUrl", lessonId, ex);
         throw new EnrollmentException(EnrollmentErrorCode.COURSE_SERVICE_UNAVAILABLE);
+    }
+
+    /**
+     * Lấy metadata khóa học phục vụ enrich tên khóa học / giảng viên (fail-open trả null nếu lỗi).
+     */
+    public CourseMetadataResponse getCourseMetadataOptional(UUID courseId) {
+        if (courseId == null) {
+            return null;
+        }
+        try {
+            return courseClient.getCourseMetadata(courseId);
+        } catch (Exception ex) {
+            log.warn("Optional Course Service metadata lookup failed for courseId={}: {}", courseId, ex.getMessage());
+            return null;
+        }
     }
 
     private void logFailure(String operation, UUID id, Throwable ex) {

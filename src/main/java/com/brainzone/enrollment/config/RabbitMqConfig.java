@@ -2,7 +2,6 @@ package com.brainzone.enrollment.config;
 
 import org.springframework.amqp.core.Binding;
 import org.springframework.amqp.core.BindingBuilder;
-import org.springframework.amqp.core.DirectExchange;
 import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueBuilder;
 import org.springframework.amqp.core.TopicExchange;
@@ -40,8 +39,8 @@ public class RabbitMqConfig {
     }
 
     @Bean
-    public DirectExchange lmsEventsDlx() {
-        return new DirectExchange(LMS_EVENTS_DLX, true, false);
+    public TopicExchange lmsEventsDlx() {
+        return new TopicExchange(LMS_EVENTS_DLX, true, false);
     }
 
     @Bean

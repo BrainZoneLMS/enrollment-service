@@ -400,12 +400,16 @@ class EnrollmentP2Test {
         assertThat(pendingCert.getPdfS3Key()).isEqualTo("certificates/" + certificateUuid + ".pdf");
         assertThat(storageService.lastUploadedKey).isEqualTo("certificates/" + certificateUuid + ".pdf");
         assertThat(storageService.lastUploadedBytes).isNotEmpty();
-        String pdfText = new String(storageService.lastUploadedBytes, java.nio.charset.StandardCharsets.US_ASCII);
-        assertThat(pdfText).startsWith("%PDF-1.4");
-        assertThat(pdfText).contains("Nguyen Van A");
-        assertThat(pdfText).contains("Java Spring Boot");
-        assertThat(pdfText).contains(certificateUuid.toString());
-        assertThat(pdfText.trim()).endsWith("%%EOF");
+        String rawPdfHeader = new String(storageService.lastUploadedBytes, java.nio.charset.StandardCharsets.US_ASCII);
+        assertThat(rawPdfHeader).startsWith("%PDF-1.4");
+        assertThat(rawPdfHeader.trim()).endsWith("%%EOF");
+        try (org.apache.pdfbox.pdmodel.PDDocument pdfDoc = org.apache.pdfbox.pdmodel.PDDocument.load(storageService.lastUploadedBytes)) {
+            String extractedText = new org.apache.pdfbox.text.PDFTextStripper().getText(pdfDoc)
+                    .replaceAll("[\\u2010\\u2011\\u00AD\\-]", "-");
+            assertThat(extractedText).contains("Nguyen Van A");
+            assertThat(extractedText).contains("Java Spring Boot");
+            assertThat(extractedText).contains(certificateUuid.toString());
+        }
 
         ArgumentCaptor<OutboxEvent> outboxCaptor = ArgumentCaptor.forClass(OutboxEvent.class);
         verify(outboxEventRepository).save(outboxCaptor.capture());

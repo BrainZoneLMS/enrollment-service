@@ -1,6 +1,7 @@
 package com.brainzone.enrollment.service;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.beans.factory.ObjectProvider;
@@ -9,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import io.minio.BucketExistsArgs;
+import io.minio.GetObjectArgs;
 import io.minio.GetPresignedObjectUrlArgs;
 import io.minio.MakeBucketArgs;
 import io.minio.MinioClient;
@@ -87,6 +89,23 @@ public class CertificateStorageService {
             );
         } catch (Exception ex) {
             log.warn("Failed to generate MinIO pre-signed URL for objectKey={}: {}", objectKey, ex.getMessage());
+            return null;
+        }
+    }
+
+    public byte[] downloadPdf(String objectKey) {
+        if (minioClient == null || objectKey == null || objectKey.isBlank()) {
+            return null;
+        }
+        try (InputStream stream = minioClient.getObject(
+                GetObjectArgs.builder()
+                        .bucket(bucketName)
+                        .object(objectKey)
+                        .build()
+        )) {
+            return stream.readAllBytes();
+        } catch (Exception ex) {
+            log.warn("Failed to download certificate PDF from MinIO for objectKey={}: {}", objectKey, ex.getMessage());
             return null;
         }
     }
