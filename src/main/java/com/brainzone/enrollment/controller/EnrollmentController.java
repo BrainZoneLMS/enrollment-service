@@ -55,18 +55,42 @@ public class EnrollmentController {
 
     /**
      * Endpoint: POST /api/v1/courses/{courseId}/enroll
+     * Chỉ tài khoản Học viên (ROLE_STUDENT) mới được phép ghi danh khóa học.
     **/
     @PostMapping("/courses/{courseId}/enroll")
     public ResponseEntity<ApiResponse<EnrollmentResponse>> enrollCourse(
-        @PathVariable UUID courseId
+        @PathVariable UUID courseId,
+        @RequestHeader(value = "X-User-Roles", required = false) String rolesHeader
     ) {
         UUID studentId = requireCurrentUserId();
+        if (!hasStudentRole(rolesHeader)) {
+            throw new EnrollmentException(
+                    EnrollmentErrorCode.FORBIDDEN_OPERATION,
+                    "Chỉ tài khoản Học viên (ROLE_STUDENT) mới được phép ghi danh khóa học."
+            );
+        }
         EnrollmentResult result = enrollmentService.enrollCourse(studentId, courseId);
         
         // Chuẩn spec: HTTP 201 nếu tạo mới, HTTP 200 nếu đã ghi danh trước đó (Idempotent)
         HttpStatus status = result.isNewlyCreated() ? HttpStatus.CREATED : HttpStatus.OK;
 
         return ResponseEntity.status(status).body(ApiResponse.ok(result.data()));
+    }
+
+    private boolean hasStudentRole(String rolesHeader) {
+        if (UserContextHolder.hasRole("STUDENT")) {
+            return true;
+        }
+        if (rolesHeader == null || rolesHeader.isBlank()) {
+            return false;
+        }
+        for (String token : rolesHeader.split(",")) {
+            String trimmed = token.trim();
+            if ("ROLE_STUDENT".equalsIgnoreCase(trimmed) || "STUDENT".equalsIgnoreCase(trimmed)) {
+                return true;
+            }
+        }
+        return false;
     }
     
     @GetMapping("/courses/{courseId}/enrollment-status")

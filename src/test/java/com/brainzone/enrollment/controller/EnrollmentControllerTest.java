@@ -3,6 +3,7 @@ package com.brainzone.enrollment.controller;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import org.junit.jupiter.api.AfterEach;
@@ -40,6 +41,8 @@ import com.lms.common.context.UserContextHolder;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -65,6 +68,7 @@ class EnrollmentControllerTest {
         studentId = UUID.randomUUID();
         UserContextHolder.setContext(UserContext.builder()
                 .userId(studentId.toString())
+                .roles(Set.of("ROLE_STUDENT"))
                 .build());
     }
 
@@ -236,5 +240,58 @@ class EnrollmentControllerTest {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("CONCURRENT_CONFLICT"))
                 .andExpect(jsonPath("$.status").value(409));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/courses/{courseId}/enroll với ROLE_INSTRUCTOR phải trả 403 FORBIDDEN_OPERATION")
+    void enrollCourse_WhenInstructorRole_ShouldReturn403() throws Exception {
+        UUID courseId = UUID.randomUUID();
+        UserContextHolder.setContext(UserContext.builder()
+                .userId(studentId.toString())
+                .roles(Set.of("ROLE_INSTRUCTOR"))
+                .build());
+
+        mockMvc.perform(post("/api/v1/courses/{courseId}/enroll", courseId)
+                        .header("X-User-Roles", "ROLE_INSTRUCTOR"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN_OPERATION"))
+                .andExpect(jsonPath("$.status").value(403));
+
+        verify(enrollmentService, never()).enrollCourse(any(), any());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/courses/{courseId}/enroll với ROLE_ADMIN phải trả 403 FORBIDDEN_OPERATION")
+    void enrollCourse_WhenAdminRole_ShouldReturn403() throws Exception {
+        UUID courseId = UUID.randomUUID();
+        UserContextHolder.setContext(UserContext.builder()
+                .userId(studentId.toString())
+                .roles(Set.of("ROLE_ADMIN"))
+                .build());
+
+        mockMvc.perform(post("/api/v1/courses/{courseId}/enroll", courseId)
+                        .header("X-User-Roles", "ROLE_ADMIN"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN_OPERATION"))
+                .andExpect(jsonPath("$.status").value(403));
+
+        verify(enrollmentService, never()).enrollCourse(any(), any());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/courses/{courseId}/enroll khi thiếu role phải trả 403 FORBIDDEN_OPERATION")
+    void enrollCourse_WhenMissingRole_ShouldReturn403() throws Exception {
+        UUID courseId = UUID.randomUUID();
+        UserContextHolder.setContext(UserContext.builder()
+                .userId(studentId.toString())
+                .roles(Set.of())
+                .build());
+
+        mockMvc.perform(post("/api/v1/courses/{courseId}/enroll", courseId))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN_OPERATION"))
+                .andExpect(jsonPath("$.status").value(403));
+
+        verify(enrollmentService, never()).enrollCourse(any(), any());
     }
 }
