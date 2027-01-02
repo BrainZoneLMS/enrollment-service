@@ -2,6 +2,7 @@ package com.brainzone.enrollment.service.impl;
 
 import com.brainzone.enrollment.client.CourseGuardClient;
 import com.brainzone.enrollment.dto.internal.CourseMetadataResponse;
+import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
 import com.brainzone.enrollment.dto.request.CreateLessonNoteRequest;
 import com.brainzone.enrollment.dto.request.UpdateLessonNoteRequest;
 import com.brainzone.enrollment.dto.response.LessonNoteResponse;
@@ -16,7 +17,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 @Service
@@ -92,8 +96,79 @@ public class LessonNoteServiceImpl implements LessonNoteService {
             notes = lessonNoteRepository.findByStudentIdOrderByCreatedAtDesc(studentId);
         }
 
-        return notes.stream().map(LessonNoteResponse::fromEntity).toList();
+        List<LessonNoteResponse> responses = notes.stream().map(LessonNoteResponse::fromEntity).toList();
+        enrichWithCurriculum(responses);
+        return responses;
     }
+
+    /**
+     * Gắn thông tin Chương / thứ tự bài học theo giáo trình hiện hành (gọi course-service 1 lần cho mỗi khóa học).
+     * Fail-open: nếu course-service lỗi, ghi chú vẫn được trả về với các trường giáo trình = null.
+     */
+    private void enrichWithCurriculum(List<LessonNoteResponse> responses) {
+        if (responses.isEmpty()) {
+            return;
+        }
+        Map<UUID, Map<UUID, LessonPosition>> positionsByCourse = new HashMap<>();
+        Map<UUID, String> courseTitles = new HashMap<>();
+
+        responses.stream()
+                .map(LessonNoteResponse::getCourseId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .forEach(courseId -> {
+                    CourseStructureResponse structure = courseGuardClient.getCourseStructureOptional(courseId);
+                    if (structure == null) {
+                        return;
+                    }
+                    if (structure.title() != null && !structure.title().isBlank()) {
+                        courseTitles.put(courseId, structure.title().trim());
+                    }
+                    Map<UUID, LessonPosition> positions = new HashMap<>();
+                    List<CourseStructureResponse.ChapterStructureResponse> chapters =
+                            structure.chapters() != null ? structure.chapters() : List.of();
+                    for (int ci = 0; ci < chapters.size(); ci++) {
+                        CourseStructureResponse.ChapterStructureResponse chapter = chapters.get(ci);
+                        int chapterOrder = chapter.sortOrder() != null ? chapter.sortOrder() : ci + 1;
+                        List<CourseStructureResponse.LessonStructureResponse> lessons =
+                                chapter.lessons() != null ? chapter.lessons() : List.of();
+                        for (int li = 0; li < lessons.size(); li++) {
+                            CourseStructureResponse.LessonStructureResponse lesson = lessons.get(li);
+                            if (lesson.lessonId() == null) continue;
+                            int lessonOrder = lesson.sortOrder() != null ? lesson.sortOrder() : li + 1;
+                            positions.put(lesson.lessonId(), new LessonPosition(
+                                    chapter.chapterId(), chapter.title(), chapterOrder, lessonOrder, lesson.title()));
+                        }
+                    }
+                    positionsByCourse.put(courseId, positions);
+                });
+
+        for (LessonNoteResponse res : responses) {
+            String liveCourseTitle = courseTitles.get(res.getCourseId());
+            if (liveCourseTitle != null) {
+                res.setCourseTitle(liveCourseTitle);
+            }
+            Map<UUID, LessonPosition> positions = positionsByCourse.get(res.getCourseId());
+            if (positions == null) {
+                continue; // course-service không phản hồi -> giữ nguyên, inCurriculum = null
+            }
+            LessonPosition pos = positions.get(res.getLessonId());
+            if (pos == null) {
+                res.setInCurriculum(false);
+                continue;
+            }
+            res.setInCurriculum(true);
+            res.setChapterId(pos.chapterId());
+            res.setChapterTitle(pos.chapterTitle());
+            res.setChapterOrder(pos.chapterOrder());
+            res.setLessonOrder(pos.lessonOrder());
+            if (pos.lessonTitle() != null && !pos.lessonTitle().isBlank()) {
+                res.setLessonTitle(pos.lessonTitle().trim());
+            }
+        }
+    }
+
+    private record LessonPosition(UUID chapterId, String chapterTitle, int chapterOrder, int lessonOrder, String lessonTitle) {}
 
     @Override
     @Transactional
