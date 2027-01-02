@@ -20,6 +20,7 @@ import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
@@ -739,8 +740,16 @@ public class EnrollmentServiceImpl implements EnrollmentService {
         }
         Map<UUID, String> userNamesMap = fetchUserDisplayNames(userIdsToFetch);
 
-        // 4. Chuyển đổi từng Enrollment sang DTO kèm bài học gần nhất & chứng chỉ thật (nếu có)
-        return enrollmentPage.map(enrollment -> {
+        // 4. Chuyển đổi từng Enrollment sang DTO kèm bài học gần nhất & chứng chỉ thật (loại bỏ enrollment mồ côi của khóa đã bị xóa)
+        List<MyEnrollmentItemResponse> items = new ArrayList<>();
+        for (Enrollment enrollment : content) {
+            CourseMetadataResponse meta = courseMetaMap.get(enrollment.getCourseId());
+            Certificate cert = certificateByEnrollmentId.get(enrollment.getId());
+            if (meta == null && cert == null) {
+                log.warn("Skipping orphaned enrollment {} referencing missing courseId={}", enrollment.getId(), enrollment.getCourseId());
+                continue;
+            }
+
             MyEnrollmentItemResponse.LastLessonInfo lastLesson = lessonProgressRepository
                     .findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(enrollment.getId(), LessonProgressStatus.IN_PROGRESS)
                     .or(() -> lessonProgressRepository.findFirstByEnrollmentIdAndStatusOrderByUpdatedAtDesc(enrollment.getId(),
@@ -751,9 +760,6 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                             .durationSeconds(lp.getDurationSeconds())
                             .build())
                     .orElse(null);
-
-            CourseMetadataResponse meta = courseMetaMap.get(enrollment.getCourseId());
-            Certificate cert = certificateByEnrollmentId.get(enrollment.getId());
 
             String resolvedCourseTitle = meta != null && meta.title() != null && !meta.title().isBlank()
                     ? meta.title().trim()
@@ -778,7 +784,7 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                         .build();
             }
 
-            return MyEnrollmentItemResponse.builder()
+            items.add(MyEnrollmentItemResponse.builder()
                     .enrollmentId(enrollment.getId())
                     .courseId(enrollment.getCourseId())
                     .courseTitle(resolvedCourseTitle)
@@ -792,8 +798,10 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                     .lastLesson(lastLesson)
                     .certificateUuid(cert != null ? cert.getCertificateUuid() : null)
                     .certificate(certInfo)
-                    .build();
-        });
+                    .build());
+        }
+        long adjustedTotal = Math.max(items.size(), enrollmentPage.getTotalElements() - (content.size() - items.size()));
+        return new PageImpl<>(items, pageable, adjustedTotal);
     }
 
     @Override
