@@ -6,15 +6,17 @@ public enum EnrollmentErrorCode {
     // 400 Bad Request
     COURSE_NOT_PUBLISHED(HttpStatus.BAD_REQUEST, "Course Not Published", "Khóa học chưa ở trạng thái Published, không thể ghi danh."),
     INVALID_SYNC_PAYLOAD(HttpStatus.BAD_REQUEST, "Invalid Sync Payload", "Dữ liệu đồng bộ offline không hợp lệ hoặc vượt quá giới hạn 50 phần tử."),
+    INVALID_NOTE_PAYLOAD(HttpStatus.BAD_REQUEST, "Invalid Note Payload", "Nội dung ghi chú không hợp lệ."),
     
     // 403 Forbidden
     NOT_ENROLLED(HttpStatus.FORBIDDEN, "Not Enrolled", "Học viên chưa ghi danh khóa học và bài học không mở học thử."),
     LESSON_LOCKED(HttpStatus.FORBIDDEN, "Lesson Locked", "Bài học bị khóa do chưa hoàn thành bài học trước trong chế độ học tuần tự."),
     QUIZ_LOCKED(HttpStatus.FORBIDDEN, "Quiz Locked", "Bài thi Quiz bị khóa do chưa hoàn thành bài học/quiz trước theo tiến trình tuần tự."),
-    FORBIDDEN_OPERATION(HttpStatus.FORBIDDEN, "Forbidden Operation", "Cố tình truy cập hoặc chỉnh sửa tiến độ của học viên khác."),
+    FORBIDDEN_OPERATION(HttpStatus.FORBIDDEN, "Forbidden Operation", "Cố tình truy cập hoặc chỉnh sửa dữ liệu của học viên khác."),
 
     // 404 Not Found
     LESSON_NOT_FOUND(HttpStatus.NOT_FOUND, "Lesson Not Found", "Không tìm thấy mã bài học trong đề cương khóa học."),
+    NOTE_NOT_FOUND(HttpStatus.NOT_FOUND, "Note Not Found", "Không tìm thấy ghi chú bài học."),
     CERTIFICATE_NOT_FOUND(HttpStatus.NOT_FOUND, "Certificate Not Found", "Mã chứng chỉ UUID tra cứu không tồn tại trên hệ thống."),
 
     // 409 Conflict
