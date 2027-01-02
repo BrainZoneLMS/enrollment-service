@@ -76,6 +76,22 @@ public class CourseGuardClient {
         }
     }
 
+    /**
+     * Lấy cấu trúc giáo trình (chương/bài + thứ tự) phục vụ enrich dữ liệu hiển thị (fail-open trả null nếu lỗi).
+     * Dùng cho các tính năng đọc không mang tính bảo mật như Sổ tay ghi chú, không áp dụng Fail-Closed.
+     */
+    public CourseStructureResponse getCourseStructureOptional(UUID courseId) {
+        if (courseId == null) {
+            return null;
+        }
+        try {
+            return courseClient.getCourseStructure(courseId);
+        } catch (Exception ex) {
+            log.warn("Optional Course Service structure lookup failed for courseId={}: {}", courseId, ex.getMessage());
+            return null;
+        }
+    }
+
     private void logFailure(String operation, UUID id, Throwable ex) {
         if (ex instanceof CallNotPermittedException) {
             log.error("CircuitBreaker '{}' is OPEN during {}({})", CIRCUIT_BREAKER_NAME, operation, id);

@@ -1,6 +1,7 @@
 package com.brainzone.enrollment.service.impl;
 
 import com.brainzone.enrollment.client.CourseGuardClient;
+import com.brainzone.enrollment.dto.internal.CourseStructureResponse;
 import com.brainzone.enrollment.dto.request.CreateLessonNoteRequest;
 import com.brainzone.enrollment.dto.request.UpdateLessonNoteRequest;
 import com.brainzone.enrollment.dto.response.LessonNoteResponse;
@@ -31,13 +32,20 @@ class LessonNoteServiceImplTest {
     private LessonNoteRepository lessonNoteRepository;
 
     private LessonNoteServiceImpl lessonNoteService;
+    private CourseStructureResponse stubCourseStructure;
 
     @BeforeEach
     void setUp() {
+        stubCourseStructure = null;
         CourseGuardClient stubGuard = new CourseGuardClient(null) {
             @Override
             public com.brainzone.enrollment.dto.internal.CourseMetadataResponse getCourseMetadataOptional(UUID courseId) {
                 return null;
+            }
+
+            @Override
+            public CourseStructureResponse getCourseStructureOptional(UUID courseId) {
+                return stubCourseStructure;
             }
         };
         lessonNoteService = new LessonNoteServiceImpl(lessonNoteRepository, stubGuard);
@@ -122,7 +130,7 @@ class LessonNoteServiceImplTest {
         assertThatThrownBy(() -> lessonNoteService.updateNote(otherStudentId, noteId, new UpdateLessonNoteRequest("Hacked")))
                 .isInstanceOf(EnrollmentException.class)
                 .extracting("errorCode")
-                .isEqualTo(EnrollmentErrorCode.FORBIDDEN_OPERATION);
+                .isEqualTo(EnrollmentErrorCode.FORBIDDEN_OPERATION.name());
     }
 
     @Test
@@ -146,7 +154,7 @@ class LessonNoteServiceImplTest {
         assertThatThrownBy(() -> lessonNoteService.deleteNote(otherStudentId, noteId))
                 .isInstanceOf(EnrollmentException.class)
                 .extracting("errorCode")
-                .isEqualTo(EnrollmentErrorCode.FORBIDDEN_OPERATION);
+                .isEqualTo(EnrollmentErrorCode.FORBIDDEN_OPERATION.name());
         verify(lessonNoteRepository, never()).delete(any());
     }
 
@@ -173,5 +181,74 @@ class LessonNoteServiceImplTest {
         assertThat(list).hasSize(1);
         assertThat(list.get(0).getTimestampSeconds()).isNull();
         assertThat(list.get(0).getLessonType()).isEqualTo(LessonType.READING);
+        assertThat(list.get(0).getInCurriculum()).isNull();
+    }
+
+    @Test
+    void getMyNotes_EnrichesChapterAndLessonOrderFromCourseStructure() {
+        UUID studentId = UUID.randomUUID();
+        UUID courseId = UUID.randomUUID();
+        UUID chapterId = UUID.randomUUID();
+        UUID lessonId = UUID.randomUUID();
+        UUID removedLessonId = UUID.randomUUID();
+
+        stubCourseStructure = new CourseStructureResponse(
+                courseId,
+                "Java Core 21 Live",
+                "FLEXIBLE",
+                1,
+                1,
+                600,
+                List.of(new CourseStructureResponse.ChapterStructureResponse(
+                        chapterId,
+                        "Chương 1: Nền tảng OOP",
+                        1,
+                        List.of(new CourseStructureResponse.LessonStructureResponse(
+                                lessonId,
+                                "Bài 1: OOP trong 8 phút",
+                                "VIDEO",
+                                2,
+                                480,
+                                true
+                        ))
+                ))
+        );
+
+        LessonNote activeNote = LessonNote.builder()
+                .id(UUID.randomUUID())
+                .studentId(studentId)
+                .courseId(courseId)
+                .lessonId(lessonId)
+                .lessonType(LessonType.VIDEO)
+                .timestampSeconds(30)
+                .content("Note bài hiện hành")
+                .build();
+        LessonNote removedNote = LessonNote.builder()
+                .id(UUID.randomUUID())
+                .studentId(studentId)
+                .courseId(courseId)
+                .lessonId(removedLessonId)
+                .lessonType(LessonType.READING)
+                .content("Note bài đã xóa")
+                .build();
+
+        when(lessonNoteRepository.findByStudentIdOrderByCreatedAtDesc(studentId))
+                .thenReturn(List.of(activeNote, removedNote));
+
+        List<LessonNoteResponse> list = lessonNoteService.getMyNotes(studentId, null, null, null);
+        assertThat(list).hasSize(2);
+
+        LessonNoteResponse enriched = list.get(0);
+        assertThat(enriched.getCourseTitle()).isEqualTo("Java Core 21 Live");
+        assertThat(enriched.getChapterId()).isEqualTo(chapterId);
+        assertThat(enriched.getChapterTitle()).isEqualTo("Chương 1: Nền tảng OOP");
+        assertThat(enriched.getChapterOrder()).isEqualTo(1);
+        assertThat(enriched.getLessonOrder()).isEqualTo(2);
+        assertThat(enriched.getLessonTitle()).isEqualTo("Bài 1: OOP trong 8 phút");
+        assertThat(enriched.getInCurriculum()).isTrue();
+
+        LessonNoteResponse stale = list.get(1);
+        assertThat(stale.getInCurriculum()).isFalse();
+        assertThat(stale.getChapterId()).isNull();
     }
 }

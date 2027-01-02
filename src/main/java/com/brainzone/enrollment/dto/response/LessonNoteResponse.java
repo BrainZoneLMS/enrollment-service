@@ -24,6 +24,15 @@ public class LessonNoteResponse {
     private String content;
     private String courseTitle;
     private String lessonTitle;
+
+    /** Thông tin giáo trình được enrich lúc đọc từ course-service (null nếu không tra cứu được). */
+    private UUID chapterId;
+    private String chapterTitle;
+    private Integer chapterOrder;
+    private Integer lessonOrder;
+    /** false khi bài học không còn trong giáo trình hiện tại; null khi chưa xác định (course-service lỗi). */
+    private Boolean inCurriculum;
+
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;
 
